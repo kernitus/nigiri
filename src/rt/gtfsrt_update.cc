@@ -305,9 +305,9 @@ bool add_rt_trip(source_idx_t const src,
   };
   auto const direction_id = [&]() -> direction_id_t {
     if (is_added(sr) && tripUpdate.trip().has_direction_id()) {
-      return direction_id_t{tripUpdate.trip().direction_id() != 0U};
+      return direction_id_t{std::min(tripUpdate.trip().direction_id(), 2U)};
     }
-    return direction_id_t{};
+    return direction_id_t::invalid();
   };
   auto const trip_short_name =
       tripUpdate.has_trip_properties() &&
@@ -704,7 +704,8 @@ statistics gtfsrt_update_msg(timetable const& tt,
                              source_idx_t const src,
                              std::string_view tag,
                              gtfsrt::FeedMessage const& msg,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             std::uint32_t const closure_feed_id) {
   auto span = get_otel_tracer()->StartSpan("gtfsrt_update_msg", {{"tag", tag}});
   auto scope = opentelemetry::trace::Scope{span};
 
@@ -724,6 +725,9 @@ statistics gtfsrt_update_msg(timetable const& tt,
                      msg.header().timestamp());
   span->SetAttribute("nigiri.gtfsrt.total_entities", msg.entity_size());
 
+  auto const full_dataset =
+      msg.header().incrementality() == gtfsrt::FeedHeader::FULL_DATASET;
+  auto closure_changes = stop_closures::feed_t{};
   for (auto const& entity : msg.entity()) {
     auto const unsupported = [&](bool const is_set, char const* field,
                                  int& stat) {
@@ -735,12 +739,21 @@ statistics gtfsrt_update_msg(timetable const& tt,
       }
     };
 
-    unsupported(entity.has_is_deleted() && entity.is_deleted(), "deleted",
-                stats.unsupported_deleted_);
+    unsupported(entity.is_deleted(), "deleted", stats.unsupported_deleted_);
 
     if (entity.has_alert()) {
       handle_alert(today, tt, rtt, src, tag, entity.alert(), stats);
+      auto rules = entity.is_deleted()
+                       ? std::vector<stop_closures::rule>{}
+                       : read_stop_closures(today, tt, src, entity.alert());
+      if (!rules.empty() || !full_dataset) {
+        closure_changes.insert_or_assign(entity.id(), std::move(rules));
+      }
       continue;
+    }
+    if (!full_dataset && entity.is_deleted()) {
+      closure_changes.insert_or_assign(entity.id(),
+                                       std::vector<stop_closures::rule>{});
     }
 
     if (use_vehicle_position) {
@@ -898,6 +911,8 @@ statistics gtfsrt_update_msg(timetable const& tt,
     }
   }
 
+  rtt.closures_.update(tt, src, closure_feed_id, full_dataset,
+                       std::move(closure_changes));
   return stats;
 }
 
@@ -907,7 +922,8 @@ statistics gtfsrt_update_buf(timetable const& tt,
                              std::string_view tag,
                              std::string_view protobuf,
                              gtfsrt::FeedMessage& msg,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             std::uint32_t const closure_feed_id) {
   msg.Clear();
 
   auto const success =
@@ -919,7 +935,8 @@ statistics gtfsrt_update_buf(timetable const& tt,
     return {.parser_error_ = true};
   }
 
-  return gtfsrt_update_msg(tt, rtt, src, tag, msg, use_vehicle_position);
+  return gtfsrt_update_msg(tt, rtt, src, tag, msg, use_vehicle_position,
+                           closure_feed_id);
 }
 
 statistics gtfsrt_update_buf(timetable const& tt,
@@ -927,10 +944,11 @@ statistics gtfsrt_update_buf(timetable const& tt,
                              source_idx_t const src,
                              std::string_view tag,
                              std::string_view protobuf,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             std::uint32_t const closure_feed_id) {
   auto msg = gtfsrt::FeedMessage{};
   return gtfsrt_update_buf(tt, rtt, src, tag, protobuf, msg,
-                           use_vehicle_position);
+                           use_vehicle_position, closure_feed_id);
 }
 
 }  // namespace nigiri::rt

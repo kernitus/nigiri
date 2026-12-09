@@ -18,6 +18,7 @@
 #include "nigiri/common/interval.h"
 #include "nigiri/rt/run.h"
 #include "nigiri/rt/service_alert.h"
+#include "nigiri/rt/stop_closures.h"
 #include "nigiri/stop.h"
 #include "nigiri/string_store.h"
 #include "nigiri/timetable.h"
@@ -61,16 +62,17 @@ using change_callback_t =
 // - All RT transports that did not exist in the static timetable, can be looked
 //   up with their trip_id in the RT timetable.
 struct rt_timetable {
-  rt_transport_idx_t add_rt_transport(source_idx_t,
-                                      timetable const&,
-                                      transport,
-                                      std::span<stop::value_type> stop_seq = {},
-                                      std::span<delta_t> time_seq = {},
-                                      std::string_view new_trip_id = {},
-                                      std::string_view route_id = {},
-                                      direction_id_t = {},
-                                      std::string_view trip_short_name = {},
-                                      delta_t = 0);
+  rt_transport_idx_t add_rt_transport(
+      source_idx_t,
+      timetable const&,
+      transport,
+      std::span<stop::value_type> stop_seq = {},
+      std::span<delta_t> time_seq = {},
+      std::string_view new_trip_id = {},
+      std::string_view route_id = {},
+      direction_id_t = direction_id_t::invalid(),
+      std::string_view trip_short_name = {},
+      delta_t = 0);
 
   delta_t unix_to_delta(unixtime_t const t) const {
     auto const d =
@@ -140,8 +142,10 @@ struct rt_timetable {
     return (has_profile_td_footpaths(prf_idx) &&
             (has_td_footpaths_out_[prf_idx].any() ||
              has_td_footpaths_in_[prf_idx].any())) ||
-           iv.overlaps(coverage_);
+           iv.overlaps(coverage_) || closures_.affects(iv);
   }
+
+  bool is_stop_closed(timetable const&, rt::run, stop_idx_t, event_type) const;
 
   interval<unixtime_t> rt_transport_interval(
       rt_transport_idx_t const rt_t) const {
@@ -415,6 +419,7 @@ struct rt_timetable {
   vector_map<rt_transport_idx_t, source_idx_t> rt_transport_src_;
 
   bitvec_map<rt_transport_idx_t> rt_transport_direction_id_;
+  bitvec_map<rt_transport_idx_t> rt_transport_has_direction_id_;
   vector_map<rt_transport_idx_t, route_id_idx_t> rt_transport_route_id_;
 
   // RT transport -> direction for each section
@@ -455,6 +460,7 @@ struct rt_timetable {
 
   // Service alerts
   alerts alerts_;
+  stop_closures closures_;
 
   change_callback_t change_callback_;
 

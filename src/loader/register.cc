@@ -809,7 +809,10 @@ route_id_idx_t register_route(timetable& tt,
   return idx;
 }
 
-trip_idx_t register_trip(timetable& tt, import_context& ctx, trip const& t) {
+trip_idx_t register_trip(timetable& tt,
+                         import_context& ctx,
+                         trip const& t,
+                         bool const has_gtfs_direction_id) {
   auto const trip_idx = trip_idx_t{tt.n_trips()};
 
   if (t.route_ != route_id_idx_t::invalid()) {  // HRD
@@ -817,6 +820,12 @@ trip_idx_t register_trip(timetable& tt, import_context& ctx, trip const& t) {
     tt.trip_direction_id_.resize(to_idx(trip_idx) + 1U);
     tt.trip_direction_id_.set(trip_idx, t.direction_ == direction_id_t{1U});
   }
+  tt.trip_has_gtfs_direction_id_.resize(to_idx(trip_idx) + 1U);
+  tt.trip_has_gtfs_direction_id_.set(
+      trip_idx, has_gtfs_direction_id &&
+                    t.route_ != route_id_idx_t::invalid() &&
+                    (t.direction_ == direction_id_t{0U} ||
+                     t.direction_ == direction_id_t{1U}));
   tt.trip_route_id_.emplace_back(t.route_);
 
   tt.trip_id_strings_.emplace_back(t.id_);

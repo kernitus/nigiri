@@ -47,7 +47,7 @@ void optimize_initial_departure(timetable const& tt,
       // don't skip over via stops
       break;
     }
-    if (!stp.in_allowed()) {
+    if (!stp.in_allowed() || stp.is_closed(event_type::kDep)) {
       continue;
     }
     for (auto const& o : offsets) {
@@ -117,7 +117,7 @@ void optimize_initial_start_footpath(timetable const& tt,
       break;  // don't skip over via stops
     }
 
-    if (!stp.in_allowed()) {
+    if (!stp.in_allowed() || stp.is_closed(event_type::kDep)) {
       continue;
     }
 
@@ -181,7 +181,7 @@ void optimize_last_arrival(timetable const& tt,
   fr.stop_range_ = {range_from, fr.size()};
 
   for (auto const stp : fr) {
-    if (!stp.out_allowed()) {
+    if (!stp.out_allowed() || stp.is_closed(event_type::kArr)) {
       continue;
     }
     for (auto const& o : *offsets) {
@@ -253,7 +253,7 @@ void optimize_final_egress_footpath(timetable const& tt,
   fr.stop_range_ = {range_from, fr.size()};
 
   for (auto const stp : fr) {
-    if (!stp.out_allowed()) {
+    if (!stp.out_allowed() || stp.is_closed(event_type::kArr)) {
       continue;
     }
     auto const l = search_location(q.prf_idx_, stp);
@@ -437,12 +437,12 @@ void optimize_transfers(timetable const& tt,
         trip_at(rt::frun{tt, rtt, ree_to.r_}[ree_to.stop_range_.from_],
                 event_type::kDep));
     for (auto stp_from : fr_from) {
-      if (!stp_from.out_allowed()) {
+      if (!stp_from.out_allowed() || stp_from.is_closed(event_type::kArr)) {
         continue;
       }
       auto const from_trip = trip_at(stp_from, event_type::kArr);
       for (auto stp_to : fr_to) {
-        if (!stp_to.in_allowed()) {
+        if (!stp_to.in_allowed() || stp_to.is_closed(event_type::kDep)) {
           continue;
         }
 

@@ -293,6 +293,11 @@ private:
   bool update_rt_transport(unsigned k,
                            rt_transport_idx_t,
                            filter_mask_t section_mask);
+  template <bool Realtime>
+  bool update_run(unsigned k,
+                  route_idx_t,
+                  rt::run const&,
+                  filter_mask_t section_mask);
 
   template <typename Stops, typename Ridable, typename Alight, typename Board>
   bool scan_stops(unsigned k,

@@ -342,6 +342,7 @@ struct timetable {
 
   // Trip -> direction (valid options 0 or 1)
   bitvec_map<trip_idx_t> trip_direction_id_;
+  bitvec_map<trip_idx_t> trip_has_gtfs_direction_id_;
 
   // Trip -> route name
   vector_map<trip_idx_t, route_id_idx_t> trip_route_id_;

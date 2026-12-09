@@ -14,6 +14,166 @@
 
 namespace nigiri {
 
+void stop_closures::update(timetable const& tt,
+                           source_idx_t const source,
+                           std::uint32_t const feed_id,
+                           bool const full_dataset,
+                           feed_t changes) {
+  auto const key = std::pair{source, feed_id};
+  auto const existing = feeds_.find(key);
+  if (changes.empty() && (!full_dataset || existing == end(feeds_))) {
+    return;
+  }
+
+  if (full_dataset) {
+    if (changes.empty()) {
+      feeds_.erase(existing);
+    } else {
+      feeds_.insert_or_assign(key, std::move(changes));
+    }
+  } else {
+    auto& feed = feeds_[key];
+    for (auto& [id, rules] : changes) {
+      if (rules.empty()) {
+        feed.erase(id);
+      } else {
+        feed.insert_or_assign(id, std::move(rules));
+      }
+    }
+    if (feed.empty()) {
+      feeds_.erase(key);
+    }
+  }
+
+  by_location_.clear();
+  routes_.clear();
+  coverage_ = {};
+  for (auto const& [_, feed] : feeds_) {
+    for (auto const& [_, rules] : feed) {
+      for (auto const& closure : rules) {
+        by_location_[closure.location_].push_back(closure);
+        for (auto const& period : *closure.periods_) {
+          coverage_ = coverage_.hull(period);
+        }
+      }
+    }
+  }
+  auto const mark_routes = [&](auto const& recurse, location_idx_t const l,
+                               unsigned const depth) -> void {
+    auto const routes = tt.location_routes_[l];
+    routes_.insert(begin(routes), end(routes));
+    if (depth < kMaxParentDepth && to_idx(l) < tt.locations_.children_.size()) {
+      for (auto const child : tt.locations_.children_[l]) {
+        recurse(recurse, child, depth + 1U);
+      }
+    }
+  };
+  for (auto const& [l, _] : by_location_) {
+    mark_routes(mark_routes, l, 0U);
+  }
+}
+
+bool rt_timetable::is_stop_closed(timetable const& tt,
+                                  rt::run r,
+                                  stop_idx_t const stop_idx,
+                                  event_type const event) const {
+  if (closures_.empty() || !r.valid()) {
+    return false;
+  }
+
+  auto const stops =
+      r.is_rt()
+          ? std::span{rt_transport_location_seq_[r.rt_]}
+          : std::span{tt.route_location_seq_[tt.transport_route_[r.t_.t_idx_]]};
+  if (stop_idx >= stops.size() ||
+      (event == event_type::kArr ? stop_idx == 0U
+                                 : stop_idx + 1U == stops.size())) {
+    return false;
+  }
+  auto const event_time = [&] {
+    return r.is_rt() ? unix_event_time(r.rt_, stop_idx, event)
+                     : tt.event_time(r.t_, stop_idx, event);
+  };
+  if (r.is_rt() && !r.is_scheduled()) {
+    r.t_ = resolve_static(r.rt_);
+  }
+
+  auto const applies = [&](stop_closures::rule const& rule) {
+    auto const time = event_time();
+    if (!utl::any_of(*rule.periods_, [&](auto const& period) {
+          return period.contains(time);
+        })) {
+      return false;
+    }
+
+    auto const matches_route = [&](source_idx_t const source,
+                                   route_id_idx_t const route) {
+      if (source != rule.source_ ||
+          (rule.route_ != route_id_idx_t::invalid() && rule.route_ != route)) {
+        return false;
+      }
+      if (rule.agency_ == provider_idx_t::invalid() &&
+          rule.type_ == route_type_t::invalid()) {
+        return true;
+      }
+      if (route == route_id_idx_t::invalid()) {
+        return false;
+      }
+      auto const& routes = tt.route_ids_[source];
+      return (rule.agency_ == provider_idx_t::invalid() ||
+              routes.route_id_provider_[route] == rule.agency_) &&
+             (rule.type_ == route_type_t::invalid() ||
+              routes.route_id_type_[route] == rule.type_);
+    };
+
+    if (!r.is_scheduled()) {
+      return rule.trip_ == trip_idx_t::invalid() &&
+             (rule.direction_ == direction_id_t::invalid() ||
+              (rt_transport_has_direction_id_.test(r.rt_) &&
+               to_idx(rule.direction_) ==
+                   rt_transport_direction_id_.test(r.rt_))) &&
+             matches_route(rt_transport_src_[r.rt_],
+                           rt_transport_route_id_[r.rt_]);
+    }
+    if (rule.instance_.is_valid() && rule.instance_ != r.t_) {
+      return false;
+    }
+    auto const sections = tt.transport_to_trip_section_[r.t_.t_idx_];
+    auto const section = event == event_type::kDep ? stop_idx : stop_idx - 1U;
+    if (sections.empty() ||
+        (sections.size() != 1U && section >= sections.size())) {
+      return false;
+    }
+    if (r.is_rt() && sections.size() != 1U &&
+        stops.size() !=
+            tt.route_location_seq_[tt.transport_route_[r.t_.t_idx_]].size()) {
+      return false;
+    }
+    auto const trips =
+        tt.merged_trips_[sections[sections.size() == 1U ? 0U : section]];
+    // A closure for one identity is insufficient to withdraw a shared run.
+    return !trips.empty() && utl::all_of(trips, [&](trip_idx_t const trip) {
+      return (rule.trip_ == trip_idx_t::invalid() || rule.trip_ == trip) &&
+             (rule.direction_ == direction_id_t::invalid() ||
+              (tt.trip_has_gtfs_direction_id_.test(trip) &&
+               to_idx(rule.direction_) == tt.trip_direction_id_.test(trip))) &&
+             matches_route(tt.trip_id_src_[trip], tt.trip_route_id_[trip]);
+    });
+  };
+  auto l = stop{stops[stop_idx]}.location_idx();
+  for (auto depth = 0U; depth <= stop_closures::kMaxParentDepth; ++depth) {
+    if (l == location_idx_t::invalid()) {
+      break;
+    }
+    auto const it = closures_.by_location_.find(l);
+    if (it != end(closures_.by_location_) && utl::any_of(it->second, applies)) {
+      return true;
+    }
+    l = is_rt_location(l) ? static_location(l) : tt.locations_.parents_[l];
+  }
+  return false;
+}
+
 rt_transport_idx_t rt_timetable::add_rt_transport(
     source_idx_t const src,
     timetable const& tt,
@@ -108,7 +268,14 @@ rt_transport_idx_t rt_timetable::add_rt_transport(
   rt_transport_trip_short_names_.emplace_back(trip_short_name);
 
   rt_transport_direction_id_.resize(rt_transport_direction_id_.size() + 1U);
-  rt_transport_direction_id_.set(rt_t, direction_id != direction_id_t{});
+  rt_transport_direction_id_.set(rt_t,
+                                 direction_id != direction_id_t{} &&
+                                     direction_id != direction_id_t::invalid());
+  rt_transport_has_direction_id_.resize(rt_transport_has_direction_id_.size() +
+                                        1U);
+  rt_transport_has_direction_id_.set(
+      rt_t,
+      direction_id == direction_id_t{0U} || direction_id == direction_id_t{1U});
 
   if (r != route_idx_t::invalid()) {
     rt_transport_section_clasz_.emplace_back(tt.route_section_clasz_[r]);

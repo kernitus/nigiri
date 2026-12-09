@@ -79,6 +79,7 @@ struct run_stop {
   bool in_allowed_wheelchair() const;
   bool out_allowed_wheelchair() const;
   bool is_cancelled() const;
+  bool is_closed(event_type) const;
 
   bool in_allowed(bool const is_wheelchair) const;
   bool out_allowed(bool const is_wheelchair) const;

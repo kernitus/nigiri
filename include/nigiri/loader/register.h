@@ -271,7 +271,10 @@ attribute_idx_t register_attribute(timetable&, attribute const&);
 provider_idx_t register_agency(timetable&, agency const&);
 location_idx_t register_location(timetable&, import_context&, location const&);
 route_id_idx_t register_route(timetable&, import_context&, route const&);
-trip_idx_t register_trip(timetable&, import_context&, trip const&);
+trip_idx_t register_trip(timetable&,
+                         import_context&,
+                         trip const&,
+                         bool has_gtfs_direction_id = false);
 
 // The position's index on a Z-order (Morton) curve; invalid positions get 0.
 std::uint64_t morton_key(geo::latlng const&);

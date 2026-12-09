@@ -24,6 +24,164 @@ interval<unixtime_t> to_interval(transit_realtime::TimeRange const& t) {
           t.has_end() ? sec_to_unixtime(t.end()) : unixtime_t::max()};
 }
 
+std::vector<stop_closures::rule> read_stop_closures(
+    date::sys_days const today,
+    timetable const& tt,
+    source_idx_t const source,
+    transit_realtime::Alert const& alert) {
+  if (alert.effect() != transit_realtime::Alert_Effect_NO_SERVICE ||
+      (alert.impact_period().empty() &&
+       !alert.communication_period().empty())) {
+    return {};
+  }
+  auto const to_event_time = [](std::uint64_t const seconds) {
+    auto const max = std::chrono::duration_cast<std::chrono::seconds>(
+        unixtime_t::max().time_since_epoch());
+    auto const bounded =
+        std::min(seconds, static_cast<std::uint64_t>(max.count()));
+    return unixtime_t{
+        std::chrono::ceil<unixtime_t::duration>(std::chrono::seconds{bounded})};
+  };
+  auto const& raw_periods = alert.impact_period().empty()
+                                ? alert.active_period()
+                                : alert.impact_period();
+  auto periods = std::vector<interval<unixtime_t>>{};
+  for (auto const& range : raw_periods) {
+    if (!range.has_start() && !range.has_end()) {
+      continue;
+    }
+    // Event times have minute resolution. Round both limits up to preserve
+    // start inclusion and end exclusion at every representable event time.
+    auto const begin =
+        range.has_start() ? to_event_time(range.start()) : unixtime_t::min();
+    auto const end =
+        range.has_end() ? to_event_time(range.end()) : unixtime_t::max();
+    if (begin < end) {
+      periods.push_back({begin, end});
+    }
+  }
+  if (periods.empty()) {
+    return {};
+  }
+
+  auto const shared_periods =
+      std::make_shared<std::vector<interval<unixtime_t>> const>(
+          std::move(periods));
+  auto rules = std::vector<stop_closures::rule>{};
+  for (auto const& selector : alert.informed_entity()) {
+    if (!selector.has_stop_id()) {
+      continue;
+    }
+    auto const location = tt.find(location_id{selector.stop_id(), source});
+    if (!location) {
+      continue;
+    }
+    auto rule = stop_closures::rule{
+        .location_ = *location, .source_ = source, .periods_ = shared_periods};
+    auto const resolve_route = [&](std::string const& route_id) {
+      auto const route = tt.route_ids_[source].ids_.find(route_id);
+      if (!route ||
+          (rule.route_ != route_id_idx_t::invalid() && rule.route_ != *route)) {
+        return false;
+      }
+      rule.route_ = *route;
+      return true;
+    };
+    auto const set_direction = [&](std::uint32_t const direction) {
+      if (direction > 1U || (rule.direction_ != direction_id_t::invalid() &&
+                             to_idx(rule.direction_) != direction)) {
+        return false;
+      }
+      rule.direction_ = direction_id_t{direction};
+      return true;
+    };
+    if ((selector.has_route_id() && !resolve_route(selector.route_id())) ||
+        (selector.has_direction_id() &&
+         (!selector.has_route_id() ||
+          !set_direction(selector.direction_id())))) {
+      continue;
+    }
+    if (selector.has_agency_id()) {
+      rule.agency_ = tt.get_provider_idx(selector.agency_id(), source);
+      if (rule.agency_ == provider_idx_t::invalid()) {
+        continue;
+      }
+    }
+    if (selector.has_route_type()) {
+      if (selector.route_type() < 0 || selector.route_type() > 1702) {
+        continue;
+      }
+      rule.type_ = route_type_t{selector.route_type()};
+    }
+    if (!selector.has_trip()) {
+      rules.push_back(rule);
+      continue;
+    }
+
+    auto const& trip = selector.trip();
+    if (trip.has_modified_trip() ||
+        (trip.has_route_id() && !resolve_route(trip.route_id())) ||
+        (trip.has_direction_id() && !set_direction(trip.direction_id())) ||
+        (trip.has_start_time() && !trip.has_start_date())) {
+      continue;
+    }
+    if (trip.has_trip_id() && !trip.has_start_date()) {
+      for_each_trip(tt, source, trip.trip_id(), [&](trip_idx_t const index) {
+        rule.trip_ = index;
+        rules.push_back(rule);
+      });
+      continue;
+    }
+
+    try {
+      if (trip.has_start_date()) {
+        auto const& value = trip.start_date();
+        if (value.size() != 8U ||
+            date::format("%Y%m%d", loader::gtfs::parse_date(
+                                       utl::parse<unsigned>(value))) != value) {
+          continue;
+        }
+      }
+      if (trip.has_start_time()) {
+        auto const& value = trip.start_time();
+        // Only a whole-minute start can be matched against the timetable.
+        if (value.size() < 7U || value.size() > 9U ||
+            value[value.size() - 6U] != ':' || !value.ends_with(":00")) {
+          continue;
+        }
+        auto const minutes = loader::gtfs::hhmm_to_min(value).count();
+        auto const canonical =
+            fmt::format("{:02}:{:02}:00", minutes / 60, minutes % 60);
+        if (minutes < 0 ||
+            (value != canonical &&
+             !(value.size() == 7U && canonical.front() == '0' &&
+               std::string_view{canonical}.substr(1U) == value))) {
+          continue;
+        }
+      }
+      auto resolved = std::optional<stop_closures::rule>{};
+      auto ambiguous = false;
+      resolve_static(today, tt, source, trip,
+                     [&](run const& r, trip_idx_t const index) {
+                       if (resolved) {
+                         ambiguous = true;
+                         return utl::continue_t::kBreak;
+                       }
+                       rule.trip_ = index;
+                       rule.instance_ = r.t_;
+                       resolved = rule;
+                       return utl::continue_t::kContinue;
+                     });
+      if (resolved && !ambiguous) {
+        rules.push_back(*resolved);
+      }
+    } catch (std::exception const&) {
+      // The alert is still displayed even if its trip cannot be resolved.
+    }
+  }
+  return rules;
+}
+
 alert_cause convert(transit_realtime::Alert_Cause x) {
   using namespace transit_realtime;
   switch (x) {

@@ -66,10 +66,9 @@ void add_start_times_at_stop(direction const search_dir,
     auto const& traffic_days =
         rtt == nullptr ? tt.bitfields_[tt.transport_traffic_days_[t]]
                        : rtt->traffic_days(rtt->transport_traffic_days_[t]);
-    auto const stop_time =
-        tt.event_mam(t, stop_idx,
-                     (search_dir == direction::kForward ? event_type::kDep
-                                                        : event_type::kArr));
+    auto const ev =
+        search_dir == direction::kForward ? event_type::kDep : event_type::kArr;
+    auto const stop_time = tt.event_mam(t, stop_idx, ev);
 
     auto const day_offset =
         static_cast<std::uint16_t>(stop_time.count() / 1440);
@@ -82,6 +81,12 @@ void add_start_times_at_stop(direction const search_dir,
     for (auto day = first_day_idx; day <= last_day_idx; ++day) {
       if (traffic_days.test(to_idx(day - day_offset)) &&
           iv_at_stop.contains(tt.to_unixtime(day, stop_time_mam))) {
+        if (rtt != nullptr &&
+            rtt->is_stop_closed(
+                tt, {.t_ = {t, day - day_offset}, .stop_range_ = {}}, stop_idx,
+                ev)) {
+          continue;
+        }
         auto const ev_time = tt.to_unixtime(day, stop_time_mam);
         auto const d = get_duration(search_dir, ev_time, offset);
         if (!d.has_value()) {
@@ -201,10 +206,14 @@ void add_starts_in_interval(direction const search_dir,
           continue;
         }
 
-        auto const ev_time = rtt->unix_event_time(
-            rt_t, static_cast<stop_idx_t>(i),
-            (search_dir == direction::kForward ? event_type::kDep
-                                               : event_type::kArr));
+        auto const ev = search_dir == direction::kForward ? event_type::kDep
+                                                          : event_type::kArr;
+        auto const idx = static_cast<stop_idx_t>(i);
+        if (rtt->is_stop_closed(tt, {.stop_range_ = {}, .rt_ = rt_t}, idx,
+                                ev)) {
+          continue;
+        }
+        auto const ev_time = rtt->unix_event_time(rt_t, idx, ev);
         auto const d = get_duration(search_dir, ev_time, location_offset);
         if (!d.has_value()) {
           trace_start("        {} => infeasible\n", ev_time);

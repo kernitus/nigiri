@@ -7,6 +7,7 @@
 #include "utl/verify.h"
 
 #include "nigiri/location_routes.h"
+#include "nigiri/routing/raptor/closure_runs.h"
 #include "nigiri/routing/raptor/mc_reconstruct.h"
 #include "nigiri/rt/rt_timetable.h"
 #include "nigiri/special_stations.h"
@@ -385,6 +386,31 @@ std::uint32_t basic_mcraptor<SearchDir, Criteria>::trip_order_key(
 template <direction SearchDir, typename Criteria>
 bool basic_mcraptor<SearchDir, Criteria>::update_route(
     unsigned const k, route_idx_t const r, filter_mask_t const section_mask) {
+  if (rtt_ != nullptr && rtt_->closures_.may_affect_route(r)) {
+    auto boarding_bound = kInvalid;
+    for (auto const s : tt_.route_location_seq_[r]) {
+      auto const stp = stop{s};
+      auto const l = to_idx(stp.location_idx());
+      if (stp.can_start<SearchDir>(is_wheelchair_) &&
+          state_.prev_station_mark_[l]) {
+        for_each_label(l, k - 1U, [&](typename state_t::label const& e) {
+          boarding_bound = get_best(boarding_bound, e.crit_.arr_);
+        });
+      }
+    }
+    if (boarding_bound == kInvalid ||
+        !is_better(boarding_bound, worst_at_dest_)) {
+      return false;
+    }
+    return scan_closure_runs(
+        tt_, *rtt_, r, to_unix(kFwd ? boarding_bound : worst_at_dest_),
+        to_unix(kFwd ? worst_at_dest_ : boarding_bound),
+        [&](transport const t) {
+          return update_run<false>(k, r, rt::run{.t_ = t, .stop_range_ = {}},
+                                   section_mask);
+        });
+  }
+
   return scan_stops(
       k, tt_.route_location_seq_[r], {},
       [&](stop_idx_t const stop_idx) {
@@ -440,28 +466,58 @@ bool basic_mcraptor<SearchDir, Criteria>::update_rt_transport(
     unsigned const k,
     rt_transport_idx_t const rt_t,
     filter_mask_t const section_mask) {
+  return update_run<true>(k, route_idx_t::invalid(),
+                          rt::run{.stop_range_ = {}, .rt_ = rt_t},
+                          section_mask);
+}
+
+template <direction SearchDir, typename Criteria>
+template <bool Realtime>
+bool basic_mcraptor<SearchDir, Criteria>::update_run(
+    unsigned const k,
+    route_idx_t const route,
+    rt::run const& run,
+    filter_mask_t const section_mask) {
+  auto const stop_seq =
+      Realtime ? std::span{rtt_->rt_transport_location_seq_[run.rt_]}
+               : std::span{tt_.route_location_seq_[route]};
+  auto const virts = Realtime && profile_uses_rt_virts(prf_idx_)
+                         ? rtt_->rt_stop_virts(run.rt_)
+                         : std::span<location_idx_t const>{};
+  auto const time_at = [&](stop_idx_t const i, event_type const event) {
+    return Realtime ? rt_time_at_stop(run.rt_, i, event)
+                    : time_at_stop(route, run.t_, i, event);
+  };
+  auto const has_closures = !rtt_->closures_.empty();
+  auto const can_use = [&](stop_idx_t const i, event_type const event) {
+    return !has_closures || !rtt_->is_stop_closed(tt_, run, i, event);
+  };
+  auto const ride_clasz = Realtime
+                              ? rtt_->rt_transport_section_clasz_[run.rt_][0]
+                              : tt_.route_clasz_[route];
+  auto const ride = Realtime ? to_idx(run.rt_) : to_idx(run.t_.t_idx_);
+  auto const day = Realtime ? day_idx_t::invalid() : run.t_.day_;
   return scan_stops(
-      k, rtt_->rt_transport_location_seq_[rt_t],
-      profile_uses_rt_virts(prf_idx_) ? rtt_->rt_stop_virts(rt_t)
-                                      : std::span<location_idx_t const>{},
+      k, stop_seq, virts,
       [&](stop_idx_t const stop_idx) {
-        return !section_killed(
-            rt_t, section_mask,
-            static_cast<unsigned>(kFwd ? stop_idx - 1 : stop_idx),
-            rtt_->rt_flags_per_section_);
+        auto const section =
+            static_cast<unsigned>(kFwd ? stop_idx - 1 : stop_idx);
+        return !(Realtime ? section_killed(run.rt_, section_mask, section,
+                                           rtt_->rt_flags_per_section_)
+                          : section_killed(route, section_mask, section,
+                                           tt_.route_flags_per_section_));
       },
       [&](route_label const& rl, std::uint32_t const l_idx,
           stop_idx_t const stop_idx) {
-        return alight(k, l_idx, stop_idx,
-                      rt_time_at_stop(rt_t, stop_idx, kArrEv), rl,
-                      rtt_->rt_transport_section_clasz_[rt_t][0], to_idx(rt_t),
-                      day_idx_t::invalid());
+        return can_use(stop_idx, kArrEv) &&
+               alight(k, l_idx, stop_idx, time_at(stop_idx, kArrEv), rl,
+                      ride_clasz, ride, day);
       },
       [&](mc_value const& crit, std::uint32_t const parent,
           stop_idx_t const stop_idx, location_idx_t) {
-        if (is_better_or_eq(crit.arr_,
-                            rt_time_at_stop(rt_t, stop_idx, kDepEv))) {
-          board(0U, transport{}, stop_idx, parent, crit.criteria_);
+        if (is_better_or_eq(crit.arr_, time_at(stop_idx, kDepEv)) &&
+            can_use(stop_idx, kDepEv)) {
+          board(0U, run.t_, stop_idx, parent, crit.criteria_);
         }
       });
 }

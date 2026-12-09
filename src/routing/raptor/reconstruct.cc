@@ -285,6 +285,10 @@ void reconstruct_journey_with_vias(timetable const& tt,
           delta_t,
           filter_mask_t const section_mask) -> std::optional<journey::leg> {
     auto const fr = rt::frun{tt, rtt, r};
+    if (fr[finish_stop_idx].is_closed(kFwd ? event_type::kArr
+                                           : event_type::kDep)) {
+      return std::nullopt;
+    }
     auto const n_stops =
         kFwd ? finish_stop_idx + 1U : fr.size() - finish_stop_idx;
     auto const n_vias = static_cast<via_offset_t>(q.via_stops_.size());
@@ -339,8 +343,8 @@ void reconstruct_journey_with_vias(timetable const& tt,
           break;
         }
 
-        if ((kFwd && !stp.in_allowed(is_wheelchair)) ||
-            (!kFwd && !stp.out_allowed(is_wheelchair))) {
+        if (!stp.can_start<SearchDir>(is_wheelchair) ||
+            stp.is_closed(kFwd ? event_type::kDep : event_type::kArr)) {
           ride_through(l);
           continue;
         }
@@ -411,53 +415,35 @@ void reconstruct_journey_with_vias(timetable const& tt,
 
       auto const traffic_day = to_idx(day) - event_mam.count() / 1440;
 
-      auto tr = transport{t, day_idx_t{traffic_day}};
-      auto ev_time = tt.event_time(tr, stop_idx,
-                                   kFwd ? event_type::kArr : event_type::kDep);
-      if (is_td_footpath) {
-        // The td wait can span midnight (e.g. flex window closes in the
-        // evening, connection leaves the next morning), so the transport may
-        // run on a shifted traffic day -> check activity PER shifted day
-        // (the unshifted day being inactive must not reject the transport).
-        auto const fp_time = delta_to_unix(base, time);
-
-        constexpr auto const kTdMaxDayShift =
-            static_cast<int>(routing::kMaxTravelTime.count() / 1440 + 1);
-        for (auto i = 0; i != kTdMaxDayShift; ++i) {
-          auto const td_day = day_idx_t{traffic_day - (kFwd ? i : -i)};
-          if (!is_transport_active(t, td_day)) {
-            trace_rc_transport_no_traffic;
-            continue;
-          }
-          tr = transport{t, td_day};
-          ev_time = tt.event_time(tr, stop_idx,
-                                  kFwd ? event_type::kArr : event_type::kDep);
-          if (is_better_or_eq(ev_time, fp_time)) {
-            trace_rc_transport_invalid_td_footpath;
-            goto found;
-          }
+      // A time-dependent transfer can span midnight. A service running on
+      // the nearest day may be closed at either end of this leg.
+      constexpr auto kTdDays =
+          static_cast<int>(kMaxTravelTime.count() / 1440 + 1);
+      auto const fp_time = delta_to_unix(base, time);
+      for (auto i = 0; i != (is_td_footpath ? kTdDays : 1); ++i) {
+        auto const service_day = day_idx_t{traffic_day - (kFwd ? i : -i)};
+        if (!is_transport_active(t, service_day)) {
+          trace_rc_transport_no_traffic;
+          continue;
         }
-
-        continue;
+        auto const tr = transport{t, service_day};
+        auto const ev_time = tt.event_time(
+            tr, stop_idx, kFwd ? event_type::kArr : event_type::kDep);
+        if (is_td_footpath && !is_better_or_eq(ev_time, fp_time)) {
+          trace_rc_transport_invalid_td_footpath;
+          continue;
+        }
+        auto leg = find_start_in_prev_round(
+            k,
+            {.t_ = tr,
+             .stop_range_ = {0, static_cast<stop_idx_t>(
+                                    tt.route_location_seq_[r].size())}},
+            stop_idx, unix_to_delta(base, ev_time), section_mask);
+        if (leg.has_value()) {
+          return leg;
+        }
+        trace_rc_transport_not_found;
       }
-
-      if (!is_transport_active(t, day_idx_t{traffic_day})) {
-        trace_rc_transport_no_traffic;
-        continue;
-      }
-
-    found:
-      auto leg = find_start_in_prev_round(
-          k,
-          {.t_ = tr,
-           .stop_range_ =
-               interval<stop_idx_t>{0, static_cast<stop_idx_t>(
-                                           tt.route_location_seq_[r].size())}},
-          stop_idx, unix_to_delta(base, ev_time), section_mask);
-      if (leg.has_value()) {
-        return leg;
-      }
-      trace_rc_transport_not_found;
     }
 
     return std::nullopt;

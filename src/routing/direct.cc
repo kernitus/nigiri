@@ -284,6 +284,13 @@ utl::generator<std::vector<journey::leg>> route_gen(
       }
 
       auto const tr = transport{t, start_day};
+      if (rtt != nullptr &&
+          (rtt->is_stop_closed(tt, {.t_ = tr, .stop_range_ = {}}, boarding_idx,
+                               event_type::kDep) ||
+           rtt->is_stop_closed(tt, {.t_ = tr, .stop_range_ = {}}, alighting_idx,
+                               event_type::kArr))) {
+        continue;
+      }
       auto const boarding_time =
           tt.event_time(tr, boarding_idx, event_type::kDep);
       auto const alighting_time =
@@ -339,6 +346,12 @@ utl::generator<std::vector<journey::leg>> rt_gen(
   constexpr auto kFwd = Dir == direction::kForward;
   auto const boarding_time =
       rtt.unix_event_time(rt_idx, boarding_idx, event_type::kDep);
+  if (rtt.is_stop_closed(tt, {.stop_range_ = {}, .rt_ = rt_idx}, boarding_idx,
+                         event_type::kDep) ||
+      rtt.is_stop_closed(tt, {.stop_range_ = {}, .rt_ = rt_idx}, alighting_idx,
+                         event_type::kArr)) {
+    co_return;
+  }
   auto const alighting_time =
       rtt.unix_event_time(rt_idx, alighting_idx, event_type::kArr);
   auto const loc_seq = rtt.rt_transport_location_seq_[rt_idx];
@@ -387,8 +400,11 @@ void for_each_pair(LocSeq const& loc_seq,
                    hash_set<location_idx_t> const& boarding_locs,
                    hash_set<location_idx_t> const& alighting_locs,
                    profile_idx_t const prf_idx,
+                   bool const service_dependent_stops,
+                   rt::frun const& fr,
                    Fn&& fn) {
   auto boarding_stop_idx = std::optional<stop_idx_t>{};
+  auto boardings = std::vector<stop_idx_t>{};
   for (auto i = stop_idx_t{0U}; i != static_cast<stop_idx_t>(loc_seq.size());
        ++i) {
     auto const stp = stop{loc_seq[i]};
@@ -396,12 +412,29 @@ void for_each_pair(LocSeq const& loc_seq,
                          ? stp.location_idx()
                          : virts[i];
 
-    if (boarding_stop_idx.has_value()) {
+    // The first possible pair can be closed on one service and open on the
+    // next. Keep the alternatives until the generator checks that service.
+    if (service_dependent_stops && !fr.is_rt()) {
       if (alighting_locs.contains(loc) && stp.out_allowed(prf_idx)) {
+        for (auto const from : boardings) {
+          fn(from, i);
+        }
+      }
+      if (boarding_locs.contains(loc) && stp.in_allowed(prf_idx)) {
+        boardings.push_back(i);
+      }
+      continue;
+    }
+
+    if (boarding_stop_idx.has_value()) {
+      if (alighting_locs.contains(loc) && stp.out_allowed(prf_idx) &&
+          (!service_dependent_stops || !fr[i].is_closed(event_type::kArr))) {
         fn(*boarding_stop_idx, i);
         boarding_stop_idx = std::nullopt;
       }
-    } else if (boarding_locs.contains(loc) && stp.in_allowed(prf_idx)) {
+    } else if (boarding_locs.contains(loc) && stp.in_allowed(prf_idx) &&
+               (!service_dependent_stops ||
+                !fr[i].is_closed(event_type::kDep))) {
       boarding_stop_idx = i;
     }
   }
@@ -465,7 +498,8 @@ utl::generator<std::vector<journey::leg>> get_direct_journeys(
                                     tt.route_location_seq_[r].size())}}};
             for_each_pair(tt.route_location_seq_[r], {}, boarding_locs,
                           alighting_locs, q.prf_idx_,
-                          [&](stop_idx_t const a, stop_idx_t const b) {
+                          rtt != nullptr && rtt->closures_.may_affect_route(r),
+                          fr, [&](stop_idx_t const a, stop_idx_t const b) {
                             if (sections_violate_constraints(
                                     fr, a, b, required_filters)) {
                               return;
@@ -515,6 +549,7 @@ utl::generator<std::vector<journey::leg>> get_direct_journeys(
                                 ? rtt->rt_stop_virts(x)
                                 : std::span<location_idx_t const>{},
                             boarding_locs, alighting_locs, q.prf_idx_,
+                            !rtt->closures_.empty(), fr,
                             [&](stop_idx_t const a, stop_idx_t const b) {
                               if (sections_violate_constraints(
                                       fr, a, b, required_filters)) {

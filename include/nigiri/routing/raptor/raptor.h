@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <algorithm>
 #include <limits>
 #include <span>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "nigiri/routing/limits.h"
 #include "nigiri/routing/mc_context.h"
 #include "nigiri/routing/pareto_set.h"
+#include "nigiri/routing/raptor/closure_runs.h"
 #include "nigiri/routing/raptor/debug.h"
 #include "nigiri/routing/raptor/raptor_state.h"
 #include "nigiri/routing/raptor/raptor_stats.h"
@@ -963,10 +965,32 @@ private:
   bool update_rt_transport(unsigned const k,
                            rt_transport_idx_t const rt_t,
                            filter_mask_t const section_mask) {
-    auto const stop_seq = rtt_->rt_transport_location_seq_[rt_t];
-    auto const rt_stop_virts = profile_uses_rt_virts(prf_idx_)
-                                   ? rtt_->rt_stop_virts(rt_t)
+    return update_run<WithFilters, WithSectionFilter, true>(
+        k, route_idx_t::invalid(), rt::run{.stop_range_ = {}, .rt_ = rt_t},
+        rtt_->rt_transport_location_seq_[rt_t], section_mask);
+  }
+
+  template <bool WithFilters, bool WithSectionFilter, bool Realtime>
+  bool update_run(unsigned const k,
+                  route_idx_t const route,
+                  rt::run const& run,
+                  auto const& stop_seq,
+                  filter_mask_t const section_mask) {
+    auto const rt_stop_virts = Realtime && profile_uses_rt_virts(prf_idx_)
+                                   ? rtt_->rt_stop_virts(run.rt_)
                                    : std::span<location_idx_t const>{};
+    auto const time_at_stop = [&](stop_idx_t const i, event_type const event) {
+      if constexpr (Realtime) {
+        return rt_time_at_stop(run.rt_, i, event);
+      } else {
+        return to_delta(run.t_.day_,
+                        tt_.event_mam(route, run.t_.t_idx_, i, event).count());
+      }
+    };
+    auto const has_closures = !rtt_->closures_.empty();
+    auto const can_use = [&](stop_idx_t const i, event_type const event) {
+      return !has_closures || !rtt_->is_stop_closed(tt_, run, i, event);
+    };
     // et[v] = there is an entry point on this transport such that the
     // journey has visited v via stops when the transport passes this stop
     auto et = std::array<bool, Vias + 1>{};
@@ -986,15 +1010,20 @@ private:
       auto const is_last = i == n_stops - 1U;
 
       if constexpr (WithSectionFilter) {
-        if (!is_first && section_killed(rt_t, section_mask,
-                                        static_cast<unsigned>(
-                                            kFwd ? stop_idx - 1 : stop_idx),
-                                        rtt_->rt_flags_per_section_)) {
+        auto const section =
+            static_cast<unsigned>(kFwd ? stop_idx - 1 : stop_idx);
+        auto const killed =
+            !is_first &&
+            (Realtime ? section_killed(run.rt_, section_mask, section,
+                                       rtt_->rt_flags_per_section_)
+                      : section_killed(route, section_mask, section,
+                                       tt_.route_flags_per_section_));
+        if (killed) {
           et.fill(false);
         }
       }
 
-      if ((kFwd && stop_idx != 0U) || (kBwd && stop_idx != n_stops - 1U)) {
+      if (!is_first) {
         // passing a no-stay via stop moves the ride up one via slot
         if constexpr (Vias != 0U) {
           for (auto v = Vias; v != 0U; --v) {
@@ -1006,38 +1035,28 @@ private:
           }
         }
 
-        auto const by_transport = rt_time_at_stop(
-            rt_t, stop_idx, kFwd ? event_type::kArr : event_type::kDep);
-        for (auto j = 0U; j != Vias + 1; ++j) {
-          auto const v = Vias - j;
-          if (et[v] && stp.can_finish<SearchDir>(wheelchair<WithFilters>())) {
-            auto current_best = get_best(round_times_[k - 1][l_idx][v],
-                                         tmp_[l_idx][v], best_[l_idx][v]);
-
-            if (is_better_loose(by_transport, time_at_dest_[k]) &&
-                lb_reachable(l_idx) &&
-                is_better_loose(by_transport + dir(get_lb(l_idx)),
-                                time_at_dest_[k]) &&
-                within_bounds(k, l_idx, by_transport, v)) {
-              trace_upd(
-                  "┊ │k={}    RT | name={}, dbg={}, "
-                  "time_by_transport={}, "
-                  "BETTER THAN current_best={} => update, {} marking station "
-                  "{}!\n",
-                  k, rtt_->default_trip_short_name(tt_, rt_t),
-                  rtt_->dbg(tt_, rt_t), to_unix(by_transport),
-                  to_unix(current_best),
-                  !is_better(by_transport, current_best) ? "NOT" : "",
-                  loc{tt_, stp.location_idx()});
-
-              ++stats_.n_earliest_arrival_updated_by_route_;
-              tmp_[l_idx][v] = get_best(by_transport, tmp_[l_idx][v]);
-              state_.station_mark_.set(l_idx, true);
-              if (is_better(by_transport, current_best)) {
-                current_best = by_transport;
-              }
-              any_marked = true;
+        constexpr auto const finish_event =
+            kFwd ? event_type::kArr : event_type::kDep;
+        auto const by_transport = time_at_stop(stop_idx, finish_event);
+        if (stp.can_finish<SearchDir>(wheelchair<WithFilters>()) &&
+            lb_reachable(l_idx) &&
+            is_better_loose(by_transport, time_at_dest_[k]) &&
+            is_better_loose(by_transport + dir(get_lb(l_idx)),
+                            time_at_dest_[k]) &&
+            std::ranges::any_of(et,
+                                [](bool const entered) { return entered; }) &&
+            can_use(stop_idx, finish_event)) {
+          for (auto j = 0U; j != Vias + 1; ++j) {
+            auto const v = Vias - j;
+            if (!et[v] || !within_bounds(k, l_idx, by_transport, v)) {
+              continue;
             }
+            trace_upd("┊ │k={}    run stop={} time={} => update\n", k,
+                      loc{tt_, stp.location_idx()}, to_unix(by_transport));
+            ++stats_.n_earliest_arrival_updated_by_route_;
+            tmp_[l_idx][v] = get_best(by_transport, tmp_[l_idx][v]);
+            state_.station_mark_.set(l_idx, true);
+            any_marked = true;
           }
         }
       }
@@ -1051,11 +1070,16 @@ private:
         continue;
       }
 
-      auto const by_transport = rt_time_at_stop(
-          rt_t, stop_idx, kFwd ? event_type::kDep : event_type::kArr);
+      constexpr auto const start_event =
+          kFwd ? event_type::kDep : event_type::kArr;
+      if (!can_use(stop_idx, start_event)) {
+        continue;
+      }
+      auto const by_transport = time_at_stop(stop_idx, start_event);
       for (auto v = 0U; v != Vias + 1; ++v) {
         auto const prev_round_time = round_times_[k - 1][l_idx][v];
-        if (is_better_or_eq(prev_round_time, by_transport)) {
+        if (prev_round_time != kInvalid &&
+            is_better_or_eq(prev_round_time, by_transport)) {
           et[v] = true;
         }
       }
@@ -1068,6 +1092,34 @@ private:
                     route_idx_t const r,
                     filter_mask_t const section_mask) {
     auto const stop_seq = tt_.route_location_seq_[r];
+    if constexpr (Rt) {
+      if (rtt_->closures_.may_affect_route(r)) {
+        auto boarding_bound = kInvalid;
+        for (auto const s : stop_seq) {
+          auto const stp = stop{s};
+          auto const l = to_idx(stp.location_idx());
+          if (stp.can_start<SearchDir>(wheelchair<WithFilters>()) &&
+              state_.prev_station_mark_[l]) {
+            for (auto const time : round_times_[k - 1U][l]) {
+              boarding_bound = get_best(boarding_bound, time);
+            }
+          }
+        }
+        auto const dest_bound = time_at_dest_[k];
+        if (boarding_bound == kInvalid ||
+            !is_better_or_eq(boarding_bound, dest_bound)) {
+          return false;
+        }
+        return scan_closure_runs(
+            tt_, *rtt_, r, to_unix(kFwd ? boarding_bound : dest_bound),
+            to_unix(kFwd ? dest_bound : boarding_bound),
+            [&](transport const t) {
+              return update_run<WithFilters, WithSectionFilter, false>(
+                  k, r, rt::run{.t_ = t, .stop_range_ = {}}, stop_seq,
+                  section_mask);
+            });
+      }
+    }
     bool any_marked = false;
 
     auto et = std::array<std::array<transport, Vias + 1>, Vias + 1>{};

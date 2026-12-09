@@ -338,6 +338,7 @@ trip_data read_trips(
           return kEmptyTranslation;
         }();
 
+        auto const direction = t.direction_id_->view();
         auto x = loader::trip{
             tt,
             src,
@@ -347,8 +348,7 @@ trip_data read_trips(
             display_name,
             "",
             "",
-            (t.direction_id_->view() == "1") ? direction_id_t{1U}
-                                             : direction_id_t{0U},
+            direction == "1" ? direction_id_t{1U} : direction_id_t{0U},
             route_id,
             flags,
             trip_debug{.source_file_idx_ = source_file}};
@@ -374,7 +374,8 @@ trip_data read_trips(
             x.headsign_, trip_short_name, x.direction_, shape_idx, flags,
             std::string{t.ticketing_trip_id->view()},
             t.ticketing_type.val() == 1});
-        ret.data_.back().trip_idx_ = register_trip(tt, ctx, x);
+        ret.data_.back().trip_idx_ =
+            register_trip(tt, ctx, x, direction == "0" || direction == "1");
         ret.data_.back().clasz_ = trip_clasz;
         ret.trips_.emplace(t.trip_id_->to_str(), gtfs_trp_idx);
         if (blk != nullptr) {

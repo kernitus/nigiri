@@ -509,6 +509,10 @@ bool run_stop::is_cancelled() const { return get_stop().is_cancelled(); }
 
 bool run_stop::in_allowed() const { return get_stop().in_allowed(); }
 
+bool run_stop::is_closed(event_type const ev) const {
+  return rtt() != nullptr && rtt()->is_stop_closed(tt(), *fr_, stop_idx_, ev);
+}
+
 bool run_stop::out_allowed() const { return get_stop().out_allowed(); }
 
 bool run_stop::in_allowed_wheelchair() const {
