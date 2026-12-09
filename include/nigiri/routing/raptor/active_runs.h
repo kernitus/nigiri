@@ -9,20 +9,20 @@
 namespace nigiri::routing {
 
 template <typename Fn>
-bool scan_closure_runs(timetable const& tt,
-                       rt_timetable const& rtt,
-                       route_idx_t const route,
-                       unixtime_t const earliest,
-                       unixtime_t const latest,
-                       Fn&& scan_run) {
+bool scan_active_runs(timetable const& tt,
+                      rt_timetable const* rtt,
+                      route_idx_t const route,
+                      unixtime_t const earliest,
+                      unixtime_t const latest,
+                      Fn&& scan_run) {
   auto const stop_count =
       static_cast<stop_idx_t>(tt.route_location_seq_[route].size());
   if (stop_count < 2U) {
     return false;
   }
 
-  // Two trips sharing a stop sequence can have different boarding and
-  // alighting permissions. Scan each eligible run independently.
+  // Trips sharing a stop sequence can have different operators or stop
+  // closures. Keep the individual scan within the search window.
   auto const timetable_start = tt.internal_interval().from_;
   auto const from = earliest - timetable_start;
   auto const to = latest - timetable_start;
@@ -40,7 +40,8 @@ bool scan_closure_runs(timetable const& tt,
         std::chrono::floor<date::days>(to - first.as_duration()).count());
     for (auto day = begin_day; day <= end_day; ++day) {
       auto const service_day = day_idx_t{day};
-      if (rtt.is_transport_active(t, service_day)) {
+      if (rtt == nullptr ? tt.is_transport_active(t, service_day)
+                         : rtt->is_transport_active(t, service_day)) {
         any_marked |= scan_run(transport{t, service_day});
       }
     }

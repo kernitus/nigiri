@@ -9,6 +9,7 @@
 
 #include "nigiri/for_each_meta.h"
 #include "nigiri/location_routes.h"
+#include "nigiri/routing/provider_filter.h"
 #include "nigiri/routing/search_location.h"
 #include "nigiri/routing/transfers.h"
 #include "nigiri/rt/rt_timetable.h"
@@ -49,7 +50,8 @@ void add_start_times_at_stop(direction const search_dir,
                              interval<unixtime_t> const& iv_at_stop,
                              location_offset_t const offset,
                              via_offset_t const v,
-                             std::vector<start>& starts) {
+                             std::vector<start>& starts,
+                             std::span<provider_idx_t const> const allowed) {
   auto const is_better_or_eq = [&](auto a, auto b) {
     return search_dir == direction::kForward ? a <= b : a >= b;
   };
@@ -62,12 +64,18 @@ void add_start_times_at_stop(direction const search_dir,
       iv_at_stop, first_day_idx, last_day_idx, tt.date_range_);
 
   auto const& transport_range = tt.route_transport_ranges_[route_idx];
+  auto const ev =
+      search_dir == direction::kForward ? event_type::kDep : event_type::kArr;
+  auto const section = static_cast<stop_idx_t>(
+      ev == event_type::kDep ? stop_idx : stop_idx - 1U);
   for (auto t = transport_range.from_; t != transport_range.to_; ++t) {
+    if (!allowed.empty() && !section_provider_allowed(
+                                allowed, transport_providers(tt, t), section)) {
+      continue;
+    }
     auto const& traffic_days =
         rtt == nullptr ? tt.bitfields_[tt.transport_traffic_days_[t]]
                        : rtt->traffic_days(rtt->transport_traffic_days_[t]);
-    auto const ev =
-        search_dir == direction::kForward ? event_type::kDep : event_type::kArr;
     auto const stop_time = tt.event_mam(t, stop_idx, ev);
 
     auto const day_offset =
@@ -140,7 +148,8 @@ void add_starts_in_interval(direction const search_dir,
                             duration_t const max_start_offset,
                             profile_idx_t const p,
                             std::vector<start>& starts,
-                            bool const add_ontrip) {
+                            bool const add_ontrip,
+                            std::span<provider_idx_t const> const allowed) {
   auto const routes = static_routes(tt, rtt, l);
   trace_start(
       "    add_starts_in_interval(interval={}, stop={}): {} "
@@ -180,7 +189,7 @@ void add_starts_in_interval(direction const search_dir,
           search_dir == direction::kForward
               ? interval{iv.from_, iv.to_ + max_start_offset}
               : interval{iv.from_ - max_start_offset, iv.to_},
-          location_offset, v, starts);
+          location_offset, v, starts, allowed);
     }
   }
 
@@ -209,6 +218,13 @@ void add_starts_in_interval(direction const search_dir,
         auto const ev = search_dir == direction::kForward ? event_type::kDep
                                                           : event_type::kArr;
         auto const idx = static_cast<stop_idx_t>(i);
+        auto const section =
+            static_cast<stop_idx_t>(ev == event_type::kDep ? i : i - 1U);
+        if (!allowed.empty() &&
+            !section_provider_allowed(
+                allowed, transport_providers(tt, *rtt, rt_t), section)) {
+          continue;
+        }
         if (rtt->is_stop_closed(tt, {.stop_range_ = {}, .rt_ = rt_t}, idx,
                                 ev)) {
           continue;
@@ -275,7 +291,8 @@ void get_starts(
     std::vector<start>& starts,
     bool const add_ontrip,
     profile_idx_t const prf_idx,
-    transfer_time_settings const& tts) {
+    transfer_time_settings const& tts,
+    std::span<provider_idx_t const> const allowed) {
   // A via at the start holds wherever the search counts it (see
   // collect_via_destinations).
   auto start_via = hash_set<location_idx_t>{};
@@ -351,7 +368,7 @@ void get_starts(
           [&](interval<unixtime_t> const interval) {
             add_starts_in_interval(search_dir, tt, rtt, interval, l, o, v,
                                    max_start_offset, prf_idx, starts,
-                                   add_ontrip);
+                                   add_ontrip, allowed);
           },
           [&](unixtime_t const t) {
             starts.emplace_back(start{.time_at_start_ = t,
@@ -370,7 +387,8 @@ void get_starts(
         [&](interval<unixtime_t> const interval) {
           add_starts_in_interval(search_dir, tt, rtt, interval, stop,
                                  location_offset_t{std::span{offsets}}, v,
-                                 max_start_offset, prf_idx, starts, add_ontrip);
+                                 max_start_offset, prf_idx, starts, add_ontrip,
+                                 allowed);
         },
         [&](unixtime_t const t) {
           auto const d = get_duration(search_dir, t, offsets, false);

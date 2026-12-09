@@ -105,6 +105,9 @@ raptor_state one_to_all(timetable const& tt,
       required_filters(q),
       q.transfer_time_settings_,
       q.prf_idx_};
+  if (!q.allowed_providers_.empty()) {
+    r.set_allowed_providers(q.allowed_providers_);
+  }
 
   auto const worst_time_at_dest =
       start_time +

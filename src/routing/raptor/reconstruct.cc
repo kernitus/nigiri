@@ -1,4 +1,5 @@
 #include "nigiri/routing/raptor/reconstruct.h"
+#include "nigiri/routing/provider_filter.h"
 
 #include <cassert>
 #include <array>
@@ -289,6 +290,9 @@ void reconstruct_journey_with_vias(timetable const& tt,
                                            : event_type::kDep)) {
       return std::nullopt;
     }
+    auto const providers = q.allowed_providers_.empty()
+                               ? std::span<provider_idx_t const>{}
+                               : transport_providers(tt, rtt, fr);
     auto const n_stops =
         kFwd ? finish_stop_idx + 1U : fr.size() - finish_stop_idx;
     auto const n_vias = static_cast<via_offset_t>(q.via_stops_.size());
@@ -336,7 +340,11 @@ void reconstruct_journey_with_vias(timetable const& tt,
         auto const stp = fr[stop_idx];
         auto const l = stp.get_location_idx();
 
-        if (any_filter(section_mask, [&](route_flag const f) {
+        auto const section =
+            static_cast<stop_idx_t>(kFwd ? stop_idx : stop_idx - 1U);
+        if (!section_provider_allowed(q.allowed_providers_, providers,
+                                      section) ||
+            any_filter(section_mask, [&](route_flag const f) {
               return !stp.is_flag_set(
                   f, kFwd ? event_type::kDep : event_type::kArr);
             })) {

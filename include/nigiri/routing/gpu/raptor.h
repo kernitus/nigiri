@@ -26,7 +26,7 @@ constexpr auto kRtLocationCapacity = 8192U;
 
 inline bool is_gpu_supported(query const& q,
                              rt_timetable const* rtt = nullptr) {
-  return q.via_stops_.empty() &&
+  return q.via_stops_.empty() && q.allowed_providers_.empty() &&
          (rtt == nullptr || (rtt->closures_.empty() &&
                              rtt->n_rt_locations() <= kRtLocationCapacity));
 }

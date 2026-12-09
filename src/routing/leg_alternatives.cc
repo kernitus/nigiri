@@ -39,6 +39,7 @@ query make_alternative_query(timetable const&,
       .allowed_claszes_ = q.allowed_claszes_,
       .required_filters_ = q.required_filters_,
       .transfer_time_settings_ = q.transfer_time_settings_,
+      .allowed_providers_ = q.allowed_providers_,
   };
 }
 

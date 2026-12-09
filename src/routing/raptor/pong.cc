@@ -197,6 +197,13 @@ routing_result pong(timetable const& tt,
 
   q.flip_dir();
 
+  if constexpr (!std::is_same_v<AlgoState, gpu::gpu_raptor_state>) {
+    if (!q.allowed_providers_.empty()) {
+      ping.set_allowed_providers(q.allowed_providers_);
+      pong.set_allowed_providers(q.allowed_providers_);
+    }
+  }
+
   // ========
   // >> PLAY!
   // --------
@@ -244,7 +251,8 @@ routing_result pong(timetable const& tt,
     starts.clear();
     get_starts(SearchDir, tt, rtt, start_time, q.start_, q.td_start_,
                q.via_stops_, q.max_start_offset_, q.start_match_mode_, starts,
-               false, q.prf_idx_, q.transfer_time_settings_);
+               false, q.prf_idx_, q.transfer_time_settings_,
+               q.allowed_providers_);
     ping.reset_arrivals();
     ping.next_start_time();
     for (auto const& s : starts) {
@@ -297,7 +305,7 @@ routing_result pong(timetable const& tt,
       get_starts(flip(SearchDir), tt, rtt, ping_j.dest_time_, q.start_,
                  q.td_start_, q.via_stops_, q.max_start_offset_,
                  q.start_match_mode_, starts, false, q.prf_idx_,
-                 q.transfer_time_settings_);
+                 q.transfer_time_settings_, q.allowed_providers_);
       po.next_start_time();
       for (auto const& s : starts) {
         trace_pong("---- PONG START: {} at time_at_start={} time_at_stop={}",
@@ -537,6 +545,8 @@ routing_result pong_search_with_dir(
 
   if constexpr (std::is_same_v<AlgoState, gpu::gpu_raptor_state>) {
     utl::verify(q.via_stops_.empty(), "GPU raptor does not support vias");
+    utl::verify(q.allowed_providers_.empty(),
+                "Operator selection requires CPU routing");
     return pong_with_vias<SearchDir, 0>(tt, rtt, s_state, r_state, std::move(q),
                                         timeout);
   } else {

@@ -13,7 +13,8 @@
 #include "nigiri/routing/limits.h"
 #include "nigiri/routing/mc_context.h"
 #include "nigiri/routing/pareto_set.h"
-#include "nigiri/routing/raptor/closure_runs.h"
+#include "nigiri/routing/provider_filter.h"
+#include "nigiri/routing/raptor/active_runs.h"
 #include "nigiri/routing/raptor/debug.h"
 #include "nigiri/routing/raptor/raptor_state.h"
 #include "nigiri/routing/raptor/raptor_stats.h"
@@ -131,6 +132,10 @@ struct raptor {
   }
 
   algo_stats_t get_stats() const { return stats_; }
+
+  void set_allowed_providers(std::span<provider_idx_t const> const allowed) {
+    provider_filter_.set(allowed, n_routes_);
+  }
 
   void fill_bounds(std::size_t const n_rows) {
     auto& s = state_;
@@ -987,7 +992,15 @@ private:
                         tt_.event_mam(route, run.t_.t_idx_, i, event).count());
       }
     };
-    auto const has_closures = !rtt_->closures_.empty();
+    auto const allowed = provider_filter_.allowed_;
+    auto const providers = allowed.empty() ? std::span<provider_idx_t const>{}
+                           : Realtime ? transport_providers(tt_, *rtt_, run.rt_)
+                                      : transport_providers(tt_, run.t_.t_idx_);
+    if (!allowed.empty() && providers.size() < 2U &&
+        !section_provider_allowed(allowed, providers, stop_idx_t{0U})) {
+      return false;
+    }
+    auto const has_closures = rtt_ != nullptr && !rtt_->closures_.empty();
     auto const can_use = [&](stop_idx_t const i, event_type const event) {
       return !has_closures || !rtt_->is_stop_closed(tt_, run, i, event);
     };
@@ -1009,15 +1022,16 @@ private:
       auto const is_first = i == 0U;
       auto const is_last = i == n_stops - 1U;
 
-      if constexpr (WithSectionFilter) {
+      if (!is_first) {
         auto const section =
-            static_cast<unsigned>(kFwd ? stop_idx - 1 : stop_idx);
-        auto const killed =
-            !is_first &&
-            (Realtime ? section_killed(run.rt_, section_mask, section,
-                                       rtt_->rt_flags_per_section_)
-                      : section_killed(route, section_mask, section,
-                                       tt_.route_flags_per_section_));
+            static_cast<stop_idx_t>(kFwd ? stop_idx - 1U : stop_idx);
+        auto killed = !section_provider_allowed(allowed, providers, section);
+        if constexpr (WithSectionFilter) {
+          killed |= Realtime ? section_killed(run.rt_, section_mask, section,
+                                              rtt_->rt_flags_per_section_)
+                             : section_killed(route, section_mask, section,
+                                              tt_.route_flags_per_section_);
+        }
         if (killed) {
           et.fill(false);
         }
@@ -1072,7 +1086,10 @@ private:
 
       constexpr auto const start_event =
           kFwd ? event_type::kDep : event_type::kArr;
-      if (!can_use(stop_idx, start_event)) {
+      auto const start_section =
+          static_cast<stop_idx_t>(kFwd ? stop_idx : stop_idx - 1U);
+      if (!can_use(stop_idx, start_event) ||
+          !section_provider_allowed(allowed, providers, start_section)) {
         continue;
       }
       auto const by_transport = time_at_stop(stop_idx, start_event);
@@ -1092,33 +1109,35 @@ private:
                     route_idx_t const r,
                     filter_mask_t const section_mask) {
     auto const stop_seq = tt_.route_location_seq_[r];
-    if constexpr (Rt) {
-      if (rtt_->closures_.may_affect_route(r)) {
-        auto boarding_bound = kInvalid;
-        for (auto const s : stop_seq) {
-          auto const stp = stop{s};
-          auto const l = to_idx(stp.location_idx());
-          if (stp.can_start<SearchDir>(wheelchair<WithFilters>()) &&
-              state_.prev_station_mark_[l]) {
-            for (auto const time : round_times_[k - 1U][l]) {
-              boarding_bound = get_best(boarding_bound, time);
-            }
+    auto const provider_match = provider_filter_.match(tt_, r);
+    if (provider_match == route_provider_match::kNone) {
+      return false;
+    }
+    if (provider_match == route_provider_match::kSome ||
+        (Rt && rtt_->closures_.may_affect_route(r))) {
+      auto boarding_bound = kInvalid;
+      for (auto const s : stop_seq) {
+        auto const stp = stop{s};
+        auto const l = to_idx(stp.location_idx());
+        if (stp.can_start<SearchDir>(wheelchair<WithFilters>()) &&
+            state_.prev_station_mark_[l]) {
+          for (auto const time : round_times_[k - 1U][l]) {
+            boarding_bound = get_best(boarding_bound, time);
           }
         }
-        auto const dest_bound = time_at_dest_[k];
-        if (boarding_bound == kInvalid ||
-            !is_better_or_eq(boarding_bound, dest_bound)) {
-          return false;
-        }
-        return scan_closure_runs(
-            tt_, *rtt_, r, to_unix(kFwd ? boarding_bound : dest_bound),
-            to_unix(kFwd ? dest_bound : boarding_bound),
-            [&](transport const t) {
-              return update_run<WithFilters, WithSectionFilter, false>(
-                  k, r, rt::run{.t_ = t, .stop_range_ = {}}, stop_seq,
-                  section_mask);
-            });
       }
+      auto const dest_bound = time_at_dest_[k];
+      if (boarding_bound == kInvalid ||
+          !is_better_or_eq(boarding_bound, dest_bound)) {
+        return false;
+      }
+      return scan_active_runs(
+          tt_, rtt_, r, to_unix(kFwd ? boarding_bound : dest_bound),
+          to_unix(kFwd ? dest_bound : boarding_bound), [&](transport const t) {
+            return update_run<WithFilters, WithSectionFilter, false>(
+                k, r, rt::run{.t_ = t, .stop_range_ = {}}, stop_seq,
+                section_mask);
+          });
     }
     bool any_marked = false;
 
@@ -1464,6 +1483,7 @@ private:
   clasz_mask_t allowed_claszes_;
   filter_mask_t required_filters_;
   transfer_time_settings transfer_time_settings_;
+  provider_filter provider_filter_{};
 };
 
 }  // namespace nigiri::routing

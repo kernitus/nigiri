@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <set>
+#include <span>
 #include <vector>
 
 #include "cista/reflection/comparable.h"
@@ -37,7 +38,8 @@ void get_starts(
     std::vector<start>&,
     bool add_ontrip,
     profile_idx_t,
-    transfer_time_settings const&);
+    transfer_time_settings const&,
+    std::span<provider_idx_t const> allowed_providers = {});
 
 void expand_td_offsets(timetable const&, rt_timetable const*, query&);
 

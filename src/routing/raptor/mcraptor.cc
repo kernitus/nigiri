@@ -7,7 +7,7 @@
 #include "utl/verify.h"
 
 #include "nigiri/location_routes.h"
-#include "nigiri/routing/raptor/closure_runs.h"
+#include "nigiri/routing/raptor/active_runs.h"
 #include "nigiri/routing/raptor/mc_reconstruct.h"
 #include "nigiri/rt/rt_timetable.h"
 #include "nigiri/special_stations.h"
@@ -386,7 +386,12 @@ std::uint32_t basic_mcraptor<SearchDir, Criteria>::trip_order_key(
 template <direction SearchDir, typename Criteria>
 bool basic_mcraptor<SearchDir, Criteria>::update_route(
     unsigned const k, route_idx_t const r, filter_mask_t const section_mask) {
-  if (rtt_ != nullptr && rtt_->closures_.may_affect_route(r)) {
+  auto const provider_match = provider_filter_.match(tt_, r);
+  if (provider_match == route_provider_match::kNone) {
+    return false;
+  }
+  if (provider_match == route_provider_match::kSome ||
+      (rtt_ != nullptr && rtt_->closures_.may_affect_route(r))) {
     auto boarding_bound = kInvalid;
     for (auto const s : tt_.route_location_seq_[r]) {
       auto const stp = stop{s};
@@ -402,8 +407,8 @@ bool basic_mcraptor<SearchDir, Criteria>::update_route(
         !is_better(boarding_bound, worst_at_dest_)) {
       return false;
     }
-    return scan_closure_runs(
-        tt_, *rtt_, r, to_unix(kFwd ? boarding_bound : worst_at_dest_),
+    return scan_active_runs(
+        tt_, rtt_, r, to_unix(kFwd ? boarding_bound : worst_at_dest_),
         to_unix(kFwd ? worst_at_dest_ : boarding_bound),
         [&](transport const t) {
           return update_run<false>(k, r, rt::run{.t_ = t, .stop_range_ = {}},
@@ -488,7 +493,15 @@ bool basic_mcraptor<SearchDir, Criteria>::update_run(
     return Realtime ? rt_time_at_stop(run.rt_, i, event)
                     : time_at_stop(route, run.t_, i, event);
   };
-  auto const has_closures = !rtt_->closures_.empty();
+  auto const allowed = provider_filter_.allowed_;
+  auto const providers = allowed.empty() ? std::span<provider_idx_t const>{}
+                         : Realtime ? transport_providers(tt_, *rtt_, run.rt_)
+                                    : transport_providers(tt_, run.t_.t_idx_);
+  if (!allowed.empty() && providers.size() < 2U &&
+      !section_provider_allowed(allowed, providers, stop_idx_t{0U})) {
+    return false;
+  }
+  auto const has_closures = rtt_ != nullptr && !rtt_->closures_.empty();
   auto const can_use = [&](stop_idx_t const i, event_type const event) {
     return !has_closures || !rtt_->is_stop_closed(tt_, run, i, event);
   };
@@ -501,8 +514,9 @@ bool basic_mcraptor<SearchDir, Criteria>::update_run(
       k, stop_seq, virts,
       [&](stop_idx_t const stop_idx) {
         auto const section =
-            static_cast<unsigned>(kFwd ? stop_idx - 1 : stop_idx);
-        return !(Realtime ? section_killed(run.rt_, section_mask, section,
+            static_cast<stop_idx_t>(kFwd ? stop_idx - 1U : stop_idx);
+        return section_provider_allowed(allowed, providers, section) &&
+               !(Realtime ? section_killed(run.rt_, section_mask, section,
                                            rtt_->rt_flags_per_section_)
                           : section_killed(route, section_mask, section,
                                            tt_.route_flags_per_section_));
@@ -515,7 +529,10 @@ bool basic_mcraptor<SearchDir, Criteria>::update_run(
       },
       [&](mc_value const& crit, std::uint32_t const parent,
           stop_idx_t const stop_idx, location_idx_t) {
+        auto const section =
+            static_cast<stop_idx_t>(kFwd ? stop_idx : stop_idx - 1U);
         if (is_better_or_eq(crit.arr_, time_at(stop_idx, kDepEv)) &&
+            section_provider_allowed(allowed, providers, section) &&
             can_use(stop_idx, kDepEv)) {
           board(0U, run.t_, stop_idx, parent, crit.criteria_);
         }

@@ -6,6 +6,7 @@
 #include "utl/equal_ranges_linear.h"
 #include "utl/erase_if.h"
 #include "utl/timing.h"
+#include "utl/verify.h"
 #include "utl/visit.h"
 
 #include "nigiri/get_otel_tracer.h"
@@ -165,6 +166,16 @@ struct search {
         fastest_direct_{get_fastest_direct(tt_, q_, SearchDir)},
         algo_{init(q_.allowed_claszes_, algo_state)},
         timeout_(timeout) {
+    if constexpr (requires {
+                    algo_.set_allowed_providers(q_.allowed_providers_);
+                  }) {
+      if (!q_.allowed_providers_.empty()) {
+        algo_.set_allowed_providers(q_.allowed_providers_);
+      }
+    } else {
+      utl::verify(q_.allowed_providers_.empty(),
+                  "Operator selection requires CPU RAPTOR");
+    }
     if constexpr (requires { algo_.set_td_start(q_.td_start_); }) {
       algo_.set_td_start(q_.td_start_);
       algo_.set_start_stops(q_.start_, q_.start_match_mode_);
@@ -356,7 +367,7 @@ private:
     get_starts(SearchDir, tt_, rtt_, start_interval, q_.start_, q_.td_start_,
                q_.via_stops_, q_.max_start_offset_, q_.start_match_mode_,
                state_.starts_, add_ontrip, q_.prf_idx_,
-               q_.transfer_time_settings_);
+               q_.transfer_time_settings_, q_.allowed_providers_);
     std::sort(
         begin(state_.starts_), end(state_.starts_),
         [&](start const& a, start const& b) { return kFwd ? b < a : a < b; });

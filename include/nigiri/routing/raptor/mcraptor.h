@@ -22,6 +22,7 @@
 #include "nigiri/routing/mc_breadcrumb.h"
 #include "nigiri/routing/mc_criteria.h"
 #include "nigiri/routing/pareto_set.h"
+#include "nigiri/routing/provider_filter.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/raptor_stats.h"
 #include "nigiri/routing/transfer_time_settings.h"
@@ -249,6 +250,9 @@ struct basic_mcraptor {
   void next_start_time();
   void add_start(location_idx_t, unixtime_t, via_offset_t = 0U);
   void set_td_start(td_offsets_t const& td) { start_.td_ = &td; }
+  void set_allowed_providers(std::span<provider_idx_t const> const allowed) {
+    provider_filter_.set(allowed, tt_.n_routes());
+  }
   void set_start_stops(std::vector<offset> const& offsets,
                        location_match_mode const mode) {
     start_.offsets_ = &offsets;
@@ -424,6 +428,7 @@ private:
   mc_context ctx_;
   bool is_wheelchair_;
   filter_mask_t required_filters_;
+  provider_filter provider_filter_{};
   transfer_time_settings transfer_time_settings_;
   profile_idx_t prf_idx_;
   std::vector<route_label> route_bag_;

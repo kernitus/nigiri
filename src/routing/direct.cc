@@ -1,4 +1,5 @@
 #include "nigiri/routing/direct.h"
+#include "nigiri/routing/provider_filter.h"
 
 #include <queue>
 
@@ -238,7 +239,8 @@ utl::generator<std::vector<journey::leg>> route_gen(
     stop_idx_t const boarding_idx,
     stop_idx_t const alighting_idx,
     query const& q,
-    unixtime_t const time) {
+    unixtime_t const time,
+    bool const filter_providers) {
   constexpr auto kFwd = Dir == direction::kForward;
 
   auto day_int = static_cast<int>(to_idx(tt.day_idx_mam(time).first));
@@ -284,6 +286,12 @@ utl::generator<std::vector<journey::leg>> route_gen(
       }
 
       auto const tr = transport{t, start_day};
+      if (filter_providers &&
+          !ride_providers_allowed(q.allowed_providers_,
+                                  transport_providers(tt, t), boarding_idx,
+                                  alighting_idx)) {
+        continue;
+      }
       if (rtt != nullptr &&
           (rtt->is_stop_closed(tt, {.t_ = tr, .stop_range_ = {}}, boarding_idx,
                                event_type::kDep) ||
@@ -344,6 +352,12 @@ utl::generator<std::vector<journey::leg>> rt_gen(
     query const& q,
     unixtime_t const time) {
   constexpr auto kFwd = Dir == direction::kForward;
+  if (!q.allowed_providers_.empty() &&
+      !ride_providers_allowed(q.allowed_providers_,
+                              transport_providers(tt, rtt, rt_idx),
+                              boarding_idx, alighting_idx)) {
+    co_return;
+  }
   auto const boarding_time =
       rtt.unix_event_time(rt_idx, boarding_idx, event_type::kDep);
   if (rtt.is_stop_closed(tt, {.stop_range_ = {}, .rt_ = rt_idx}, boarding_idx,
@@ -400,6 +414,7 @@ void for_each_pair(LocSeq const& loc_seq,
                    hash_set<location_idx_t> const& boarding_locs,
                    hash_set<location_idx_t> const& alighting_locs,
                    profile_idx_t const prf_idx,
+                   bool const try_alternative_pairs,
                    bool const service_dependent_stops,
                    rt::frun const& fr,
                    Fn&& fn) {
@@ -412,9 +427,9 @@ void for_each_pair(LocSeq const& loc_seq,
                          ? stp.location_idx()
                          : virts[i];
 
-    // The first possible pair can be closed on one service and open on the
-    // next. Keep the alternatives until the generator checks that service.
-    if (service_dependent_stops && !fr.is_rt()) {
+    // Keep boarding and alighting alternatives until the generator checks
+    // the individual trip's closure and operator restrictions.
+    if (try_alternative_pairs || (service_dependent_stops && !fr.is_rt())) {
       if (alighting_locs.contains(loc) && stp.out_allowed(prf_idx)) {
         for (auto const from : boardings) {
           fn(from, i);
@@ -489,6 +504,12 @@ utl::generator<std::vector<journey::leg>> get_direct_journeys(
               return;
             }
 
+            auto const match =
+                match_route_providers(tt, r, q.allowed_providers_);
+            if (match == route_provider_match::kNone) {
+              return;
+            }
+            auto const mixed = match == route_provider_match::kSome;
             auto const fr = rt::frun{
                 tt, rtt,
                 rt::run{.t_ = transport{tt.route_transport_ranges_[r].from_,
@@ -496,16 +517,26 @@ utl::generator<std::vector<journey::leg>> get_direct_journeys(
                         .stop_range_ = {
                             0U, static_cast<stop_idx_t>(
                                     tt.route_location_seq_[r].size())}}};
-            for_each_pair(tt.route_location_seq_[r], {}, boarding_locs,
-                          alighting_locs, q.prf_idx_,
-                          rtt != nullptr && rtt->closures_.may_affect_route(r),
-                          fr, [&](stop_idx_t const a, stop_idx_t const b) {
-                            if (sections_violate_constraints(
-                                    fr, a, b, required_filters)) {
-                              return;
-                            }
-                            add_gen(route_gen<Dir>(tt, rtt, r, a, b, q, time));
-                          });
+            for_each_pair(
+                tt.route_location_seq_[r], {}, boarding_locs, alighting_locs,
+                q.prf_idx_, mixed,
+                rtt != nullptr && rtt->closures_.may_affect_route(r), fr,
+                [&](stop_idx_t const a, stop_idx_t const b) {
+                  if (sections_violate_constraints(fr, a, b,
+                                                   required_filters)) {
+                    return;
+                  }
+                  if (mixed && utl::none_of(tt.route_transport_ranges_[r],
+                                            [&](auto const t) {
+                                              return ride_providers_allowed(
+                                                  q.allowed_providers_,
+                                                  transport_providers(tt, t), a,
+                                                  b);
+                                            })) {
+                    return;
+                  }
+                  add_gen(route_gen<Dir>(tt, rtt, r, a, b, q, time, mixed));
+                });
           }});
 
   // =====================================
@@ -549,6 +580,7 @@ utl::generator<std::vector<journey::leg>> get_direct_journeys(
                                 ? rtt->rt_stop_virts(x)
                                 : std::span<location_idx_t const>{},
                             boarding_locs, alighting_locs, q.prf_idx_,
+                            !q.allowed_providers_.empty(),
                             !rtt->closures_.empty(), fr,
                             [&](stop_idx_t const a, stop_idx_t const b) {
                               if (sections_violate_constraints(

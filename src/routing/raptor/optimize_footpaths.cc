@@ -8,6 +8,7 @@
 
 #include "nigiri/for_each_meta.h"
 #include "nigiri/routing/journey.h"
+#include "nigiri/routing/provider_filter.h"
 #include "nigiri/routing/search_location.h"
 #include "nigiri/routing/transfers.h"
 #include "nigiri/rt/frun.h"
@@ -20,6 +21,13 @@ namespace nigiri::routing {
 trip_idx_t trip_at(rt::run_stop const& stp, event_type const ev_type) {
   return stp.fr_->is_scheduled() ? stp.get_trip_idx(ev_type)
                                  : trip_idx_t::invalid();
+}
+
+std::span<provider_idx_t const> providers_for_optimisation(query const& q,
+                                                           rt::frun const& fr) {
+  return q.allowed_providers_.empty()
+             ? std::span<provider_idx_t const>{}
+             : transport_providers(*fr.tt_, fr.rtt_, fr);
 }
 
 void optimize_initial_departure(timetable const& tt,
@@ -39,15 +47,20 @@ void optimize_initial_departure(timetable const& tt,
   auto const& offsets = q.start_;
 
   auto r = rt::run{ree.r_};
-  r.stop_range_ = {0U, static_cast<stop_idx_t>(ree.stop_range_.to_ - 1U)};
-  for (auto const stp : rt::frun{tt, rtt, r}) {
+  auto const alighting = static_cast<stop_idx_t>(ree.stop_range_.to_ - 1U);
+  r.stop_range_ = {0U, alighting};
+  auto const fr = rt::frun{tt, rtt, r};
+  auto const providers = providers_for_optimisation(q, fr);
+  for (auto const stp : fr) {
     if (!q.via_stops_.empty() &&
         matches(tt, nullptr, location_match_mode::kEquivalent,
                 stp.get_location_idx(), q.via_stops_.front().location_)) {
       // don't skip over via stops
       break;
     }
-    if (!stp.in_allowed() || stp.is_closed(event_type::kDep)) {
+    if (!stp.in_allowed() || stp.is_closed(event_type::kDep) ||
+        !ride_providers_allowed(q.allowed_providers_, providers, stp.stop_idx_,
+                                alighting)) {
       continue;
     }
     for (auto const& o : offsets) {
@@ -109,15 +122,20 @@ void optimize_initial_start_footpath(timetable const& tt,
       get_transfers<direction::kForward>(tt, rtt, q.prf_idx_, start_loc);
 
   auto r = rt::run{ree.r_};
-  r.stop_range_ = {0U, static_cast<stop_idx_t>(ree.stop_range_.to_ - 1U)};
-  for (auto const stp : rt::frun{tt, rtt, r}) {
+  auto const alighting = static_cast<stop_idx_t>(ree.stop_range_.to_ - 1U);
+  r.stop_range_ = {0U, alighting};
+  auto const fr = rt::frun{tt, rtt, r};
+  auto const providers = providers_for_optimisation(q, fr);
+  for (auto const stp : fr) {
     if (!q.via_stops_.empty() &&
         matches(tt, nullptr, location_match_mode::kEquivalent,
                 stp.get_location_idx(), q.via_stops_[0].location_)) {
       break;  // don't skip over via stops
     }
 
-    if (!stp.in_allowed() || stp.is_closed(event_type::kDep)) {
+    if (!stp.in_allowed() || stp.is_closed(event_type::kDep) ||
+        !ride_providers_allowed(q.allowed_providers_, providers, stp.stop_idx_,
+                                alighting)) {
       continue;
     }
 
@@ -180,8 +198,11 @@ void optimize_last_arrival(timetable const& tt,
 
   fr.stop_range_ = {range_from, fr.size()};
 
+  auto const providers = providers_for_optimisation(q, fr);
   for (auto const stp : fr) {
-    if (!stp.out_allowed() || stp.is_closed(event_type::kArr)) {
+    if (!stp.out_allowed() || stp.is_closed(event_type::kArr) ||
+        !ride_providers_allowed(q.allowed_providers_, providers,
+                                ree.stop_range_.from_, stp.stop_idx_)) {
       continue;
     }
     for (auto const& o : *offsets) {
@@ -252,8 +273,11 @@ void optimize_final_egress_footpath(timetable const& tt,
 
   fr.stop_range_ = {range_from, fr.size()};
 
+  auto const providers = providers_for_optimisation(q, fr);
   for (auto const stp : fr) {
-    if (!stp.out_allowed() || stp.is_closed(event_type::kArr)) {
+    if (!stp.out_allowed() || stp.is_closed(event_type::kArr) ||
+        !ride_providers_allowed(q.allowed_providers_, providers,
+                                ree.stop_range_.from_, stp.stop_idx_)) {
       continue;
     }
     auto const l = search_location(q.prf_idx_, stp);
@@ -436,13 +460,22 @@ void optimize_transfers(timetable const& tt,
                 event_type::kArr),
         trip_at(rt::frun{tt, rtt, ree_to.r_}[ree_to.stop_range_.from_],
                 event_type::kDep));
+    auto const from_providers = providers_for_optimisation(q, fr_from);
+    auto const to_providers = providers_for_optimisation(q, fr_to);
+    auto const to_alighting =
+        static_cast<stop_idx_t>(ree_to.stop_range_.to_ - 1U);
     for (auto stp_from : fr_from) {
-      if (!stp_from.out_allowed() || stp_from.is_closed(event_type::kArr)) {
+      if (!stp_from.out_allowed() || stp_from.is_closed(event_type::kArr) ||
+          !ride_providers_allowed(q.allowed_providers_, from_providers,
+                                  ree_from.stop_range_.from_,
+                                  stp_from.stop_idx_)) {
         continue;
       }
       auto const from_trip = trip_at(stp_from, event_type::kArr);
       for (auto stp_to : fr_to) {
-        if (!stp_to.in_allowed() || stp_to.is_closed(event_type::kDep)) {
+        if (!stp_to.in_allowed() || stp_to.is_closed(event_type::kDep) ||
+            !ride_providers_allowed(q.allowed_providers_, to_providers,
+                                    stp_to.stop_idx_, to_alighting)) {
           continue;
         }
 

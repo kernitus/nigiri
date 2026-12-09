@@ -137,6 +137,7 @@ struct query {
   bool slow_direct_{false};
   double fastest_slow_direct_factor_{2.0};
   bool keep_last_ontrip_{false};
+  std::vector<provider_idx_t> allowed_providers_{};
 };
 
 inline filter_mask_t required_filters(query const& q) {
