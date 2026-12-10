@@ -539,6 +539,45 @@ TEST(fares, leg_join_rule_stop_with_transfer_rules) {
   EXPECT_EQ(without_rules, fares_a_to_c(joined_at_b, kRulesAtB, b_in_station));
 }
 
+TEST(fares, expired_free_boarding_window) {
+  constexpr auto const kFares = R"(
+# fare_products.txt
+fare_product_id,fare_product_name,amount,currency
+city,City single,2.00,EUR
+
+# fare_leg_rules.txt
+leg_group_id,fare_product_id
+city,city
+
+# fare_transfer_rules.txt
+from_leg_group_id,to_leg_group_id,transfer_count,duration_limit,duration_limit_type,fare_transfer_type
+city,city,-1,3600,1,0
+)";
+  auto const tt =
+      loader::load(mem_dir::read(fmt::format("{}{}", kBasicTimetable, kFares)),
+                   {2022_y / January / 1, 2022_y / December / 1});
+  auto const first_boarding = [](fare_transfer const& transfer) {
+    return transfer.legs_.front().joined_leg_.front()->dep_time_;
+  };
+  for (auto const destination :
+       {std::string_view{"D"}, std::string_view{"E"}}) {
+    auto const results =
+        raptor_search(tt, nullptr, "A", destination,
+                      unixtime_t{sys_days{2022_y / March / 30}});
+    ASSERT_EQ(1U, results.size());
+    auto const transfers = get_fares(tt, nullptr, *results.begin());
+
+    ASSERT_EQ(2U, transfers.size()) << destination;
+    auto const& first = transfers[0];
+    auto const& second = transfers[1];
+    ASSERT_EQ(2U, first.legs_.size()) << destination;
+    ASSERT_TRUE(first.rule_.has_value()) << destination;
+    ASSERT_EQ(destination == "D" ? 1U : 2U, second.legs_.size());
+    EXPECT_EQ(65min, first_boarding(second) - first_boarding(first));
+    EXPECT_EQ(destination == "E", second.rule_.has_value());
+  }
+}
+
 TEST(fares, simple_fares) {
   auto tt =
       loader::load(mem_dir::read(fmt::format("{}{}{}", kBasicTimetable,

@@ -657,6 +657,19 @@ bool matches([[maybe_unused]] timetable const& tt,
   return transfer_limit_ok && from_leg_group_matches && to_leg_group_matches;
 }
 
+bool is_free_boarding_window(fares::fare_transfer_rule const& rule) {
+  using transfer_rule = fares::fare_transfer_rule;
+  return rule.from_leg_group_ != leg_group_idx_t::invalid() &&
+         rule.from_leg_group_ == rule.to_leg_group_ &&
+         rule.transfer_count_ == -1 &&
+         rule.duration_limit_ != transfer_rule::kNoDurationLimit &&
+         rule.duration_limit_type_ ==
+             transfer_rule::duration_limit_type::kCurrDepNextDep &&
+         rule.fare_transfer_type_ ==
+             transfer_rule::fare_transfer_type::kAPlusAB &&
+         rule.fare_product_ == fare_product_idx_t::invalid();
+}
+
 std::vector<fare_transfer> join_transfers(
     timetable const& tt, std::vector<fare_leg> const& fare_legs) {
   auto transfers = std::vector<fare_transfer>{};
@@ -717,6 +730,21 @@ std::vector<fare_transfer> join_transfers(
           }
 
           transfers.push_back({*match_it, std::move(matched)});
+
+          if (next != to_it && is_free_boarding_window(*match_it) &&
+              !next->rule_.empty() &&
+              next->rule_.front().leg_group_idx_ == match_it->to_leg_group_ &&
+              !utl::any_of(f.fare_transfer_rules_, [&](auto const& rule) {
+                return &rule != &*match_it &&
+                       matches(tt, f, rule, *it, *it, *next, concrete_from,
+                               concrete_to);
+              })) {
+            // After a free transfer window ends, the next uncovered boarding
+            // starts a new fare. The last covered boarding was already paid
+            // for.
+            last_matched = false;
+            continue;
+          }
 
           // last one could not be matched by this rule
           // -> go back and try with all rules again
