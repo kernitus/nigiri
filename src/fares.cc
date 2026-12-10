@@ -732,16 +732,13 @@ std::vector<fare_transfer> join_transfers(
           transfers.push_back({*match_it, std::move(matched)});
 
           if (next != to_it && is_free_boarding_window(*match_it) &&
-              !next->rule_.empty() &&
-              next->rule_.front().leg_group_idx_ == match_it->to_leg_group_ &&
               !utl::any_of(f.fare_transfer_rules_, [&](auto const& rule) {
                 return &rule != &*match_it &&
                        matches(tt, f, rule, *it, *it, *next, concrete_from,
                                concrete_to);
               })) {
-            // After a free transfer window ends, the next uncovered boarding
-            // starts a new fare. The last covered boarding was already paid
-            // for.
+            // Continue with the next uncovered boarding. The previous
+            // boarding is already covered by this fare.
             last_matched = false;
             continue;
           }

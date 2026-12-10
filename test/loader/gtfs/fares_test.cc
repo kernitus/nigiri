@@ -578,6 +578,69 @@ city,city,-1,3600,1,0
   }
 }
 
+TEST(fares, free_boarding_window_before_uncovered_leg) {
+  constexpr auto const kFares = R"(
+# networks.txt
+network_id,network_name
+local,City bus
+other,Regional train
+
+# route_networks.txt
+network_id,route_id
+local,line1
+local,line2
+other,line3
+
+# fare_products.txt
+fare_product_id,fare_product_name,amount,currency
+city,City single,2.00,EUR
+regional,Regional single,3.00,EUR
+upgrade,Regional transfer,1.00,EUR
+
+# fare_transfer_rules.txt
+from_leg_group_id,to_leg_group_id,transfer_count,duration_limit,duration_limit_type,fare_transfer_type,fare_product_id
+city,city,-1,5400,1,0,
+)";
+  constexpr auto const kLegs = R"(
+# fare_leg_rules.txt
+leg_group_id,network_id,fare_product_id,rule_priority
+city,local,city,0
+)";
+  constexpr auto const kRegionalFare = "regional,other,regional,0\n";
+  auto const check_transfers = [&](bool const has_regional_fare,
+                                   bool const has_discount) {
+    SCOPED_TRACE(fmt::format("regional fare={}, discount={}", has_regional_fare,
+                             has_discount));
+    auto const tt = loader::load(
+        mem_dir::read(
+            fmt::format("{}{}{}{}{}", kBasicTimetable, kFares,
+                        has_discount ? "city,regional,,5400,1,0,upgrade\n" : "",
+                        kLegs, has_regional_fare ? kRegionalFare : "")),
+        {2022_y / January / 1, 2022_y / December / 1});
+    auto const results = raptor_search(
+        tt, nullptr, "A", "D", unixtime_t{sys_days{2022_y / March / 30}});
+    EXPECT_EQ(1U, results.size());
+    if (results.empty()) {
+      return;
+    }
+    auto const transfers = get_fares(tt, nullptr, *results.begin());
+
+    ASSERT_EQ(2U, transfers.size());
+    EXPECT_TRUE(transfers[0].rule_.has_value());
+    EXPECT_EQ(2U, transfers[0].legs_.size());
+    EXPECT_EQ(has_discount, transfers[1].rule_.has_value());
+    EXPECT_EQ(has_discount ? 2U : 1U, transfers[1].legs_.size());
+    EXPECT_EQ(has_regional_fare, !transfers[1].legs_.back().rule_.empty());
+    if (transfers[1].rule_.has_value()) {
+      EXPECT_NE(fare_product_idx_t::invalid(),
+                transfers[1].rule_->fare_product_);
+    }
+  };
+  check_transfers(false, false);
+  check_transfers(true, false);
+  check_transfers(true, true);
+}
+
 TEST(fares, simple_fares) {
   auto tt =
       loader::load(mem_dir::read(fmt::format("{}{}{}", kBasicTimetable,
