@@ -109,6 +109,109 @@ L001I01S1FES,08:31:00,08:37:00,23,19,,0,0,7.473
   EXPECT_EQ(date + 7h + 31min, fr[2].time(event_type::kArr));
 }
 
+TEST(gtfs, retains_selected_schedule_details) {
+  constexpr auto const kTimetable = R"(
+# agency.txt
+agency_id,agency_name,agency_url,agency_timezone
+tram,Tram,https://example.com,Europe/Berlin
+bus,Bus,https://example.com,Europe/Berlin
+
+# stops.txt
+stop_id,stop_name,stop_lat,stop_lon
+1,Stop 1,52.0,13.0
+2,Stop 2,52.01,13.01
+3,Stop 3,52.02,13.02
+
+# calendar_dates.txt
+service_id,date,exception_type
+first,20251207,1
+second,20251207,1
+
+# routes.txt
+route_id,agency_id,route_type
+r1,tram,0
+r2,bus,3
+
+# trips.txt
+trip_id,service_id,route_id
+t1,first,r1
+t2,second,r1
+t3,first,r2
+
+# stop_times.txt
+trip_id,arrival_time,departure_time,stop_id,stop_sequence
+t1,25:10:56,25:10:60,3,23
+t1,,25:00:24,1,1
+t2,13:00:05,13:00:05,1,1
+t2,13:05:16,13:05:16,3,2
+t3,14:00:21,14:00:21,1,1
+t3,14:11:23,14:11:23,3,2
+t1,,,2,10
+)";
+
+  auto const date = date::sys_days{2025_y / December / 7};
+  auto const load = [&](std::optional<std::string> agency) {
+    return loader::load(
+        {{.tag_ = "test",
+          .path_ = kTimetable,
+          .loader_config_ = {.gtfs_schedule_details_agency_ = agency}}},
+        {}, {date, date + date::days{2}});
+  };
+
+  auto const tt = load("tram");
+  auto const t1 = resolve(tt, nullptr, "t1", "20251207");
+  auto const t2 = resolve(tt, nullptr, "t2", "20251207");
+  auto const t3 = resolve(tt, nullptr, "t3", "20251207");
+  ASSERT_EQ(3U, t1.size());
+  ASSERT_EQ(2U, t2.size());
+  ASSERT_EQ(2U, t3.size());
+  auto const [service_1, seconds_1] =
+      tt.get_gtfs_schedule_details(t1.trip_idx());
+  auto const [service_2, seconds_2] =
+      tt.get_gtfs_schedule_details(t2.trip_idx());
+  auto const [service_3, seconds_3] =
+      tt.get_gtfs_schedule_details(t3.trip_idx());
+  ASSERT_NE(string_idx_t::invalid(), service_1);
+  ASSERT_NE(string_idx_t::invalid(), service_2);
+  EXPECT_EQ("first", tt.strings_.get(service_1));
+  EXPECT_EQ("second", tt.strings_.get(service_2));
+  EXPECT_EQ(string_idx_t::invalid(), service_3);
+  EXPECT_TRUE(seconds_3.empty());
+  ASSERT_EQ(3U, seconds_1.size());
+  EXPECT_EQ(gtfs_event_seconds::kMissing, seconds_1[0].arrival_);
+  EXPECT_EQ(24U, seconds_1[0].departure_);
+  EXPECT_EQ(gtfs_event_seconds::kMissing, seconds_1[1].arrival_);
+  EXPECT_EQ(gtfs_event_seconds::kMissing, seconds_1[1].departure_);
+  EXPECT_EQ(56U, seconds_1[2].arrival_);
+  EXPECT_EQ(gtfs_event_seconds::kMissing, seconds_1[2].departure_);
+  ASSERT_EQ(2U, seconds_2.size());
+  EXPECT_EQ(16U, seconds_2[1].arrival_);
+
+  EXPECT_EQ(date + 24h, t1[0].time(event_type::kDep));
+  EXPECT_EQ(date + 24h + 5min, t1[1].time(event_type::kArr));
+  EXPECT_EQ(date + 24h + 10min, t1[2].time(event_type::kArr));
+
+  auto const without_details = load(std::nullopt);
+  auto const t1_without_details =
+      resolve(without_details, nullptr, "t1", "20251207");
+  ASSERT_EQ(3U, t1_without_details.size());
+  EXPECT_EQ(t1[1].time(event_type::kArr),
+            t1_without_details[1].time(event_type::kArr));
+  EXPECT_TRUE(without_details.get_gtfs_schedule_details(
+                                 t1_without_details.trip_idx())
+                  .seconds_.empty());
+
+  auto const all_agencies = load("");
+  auto const bus = resolve(all_agencies, nullptr, "t3", "20251207");
+  ASSERT_EQ(2U, bus.size());
+  auto const [bus_service, bus_seconds] =
+      all_agencies.get_gtfs_schedule_details(bus.trip_idx());
+  ASSERT_NE(string_idx_t::invalid(), bus_service);
+  EXPECT_EQ("first", all_agencies.strings_.get(bus_service));
+  ASSERT_EQ(2U, bus_seconds.size());
+  EXPECT_EQ(21U, bus_seconds[0].departure_);
+}
+
 TEST(gtfs, start_end_interpolate) {
   constexpr auto const kStopTimes =
       R"(trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign,pickup_type,drop_off_type,shape_dist_traveled
