@@ -111,7 +111,8 @@ void load_timetable(loader_config const& config,
       read_trips(src, source_file_idx, tt, ctx, i18n, routes, service,
                  shape_states, load(kTripsFile).data(),
                  config.bikes_allowed_default_, config.cars_allowed_default_,
-                 config.reservation_not_required_default_, user_script);
+                 config.reservation_not_required_default_, user_script,
+                 config.gtfs_schedule_details_agency_);
   auto const booking_rules = parse_booking_rules(
       tt, ctx, i18n, load(kBookingRulesFile).data(), service);
   auto const location_groups =
@@ -149,21 +150,17 @@ void load_timetable(loader_config const& config,
       }
       if (t.requires_sorting_ &&
           (t.event_times_.empty() || t.flex_time_windows_.empty())) {
-        if (t.stop_headsigns_.empty()) {
-          // without stop headsigns
-          std::tie(t.seq_numbers_, t.stop_seq_, t.event_times_,
-                   t.flex_time_windows_, t.distance_traveled_) =
-              sort_by(t.seq_numbers_, t.stop_seq_, t.event_times_,
-                      t.flex_time_windows_, t.distance_traveled_);
-        } else {
-          // with stop headsigns
-          std::tie(t.seq_numbers_, t.stop_seq_, t.event_times_,
-                   t.flex_time_windows_, t.stop_headsigns_,
-                   t.distance_traveled_) =
-              sort_by(t.seq_numbers_, t.stop_seq_, t.event_times_,
-                      t.flex_time_windows_, t.stop_headsigns_,
-                      t.distance_traveled_);
-        }
+        auto no_seconds = std::vector<gtfs_event_seconds>{};
+        auto const details = trip_data.schedule_details_.find(t.trip_idx_);
+        auto& seconds = details == end(trip_data.schedule_details_)
+                            ? no_seconds
+                            : details->second.seconds_;
+        std::tie(t.seq_numbers_, t.stop_seq_, t.event_times_,
+                 t.flex_time_windows_, t.stop_headsigns_, t.distance_traveled_,
+                 seconds) =
+            sort_by(t.seq_numbers_, t.stop_seq_, t.event_times_,
+                    t.flex_time_windows_, t.stop_headsigns_,
+                    t.distance_traveled_, seconds);
       }
 
       if (!t.stop_headsigns_.empty()) {
@@ -171,6 +168,14 @@ void load_timetable(loader_config const& config,
       }
     }
   }
+
+  for (auto& [trip, details] : trip_data.schedule_details_) {
+    auto const idx = tt.gtfs_stop_time_seconds_.size();
+    tt.gtfs_stop_time_seconds_.emplace_back(details.seconds_);
+    tt.gtfs_schedule_details_.emplace(
+        trip, timetable::gtfs_schedule_details_idx{details.service_id_, idx});
+  }
+  trip_data.schedule_details_.clear();
 
   {
     auto const timer = scoped_timer{"loader.gtfs.trips.interpolate"};

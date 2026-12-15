@@ -1,6 +1,7 @@
 #include "nigiri/loader/gtfs/stop_time.h"
 
 #include <algorithm>
+#include <charconv>
 #include <tuple>
 
 #include "utl/enumerate.h"
@@ -24,6 +25,25 @@
 namespace nigiri::loader::gtfs {
 
 constexpr auto kMaxStopSequenceNum = std::numeric_limits<uint16_t>::max();
+
+std::uint8_t second_remainder(utl::cstr time) {
+  auto const text = time.trim().view();
+  auto const first = text.find(':');
+  if (first == std::string_view::npos) {
+    return gtfs_event_seconds::kMissing;
+  }
+  auto const second = text.find(':', first + 1U);
+  if (second == std::string_view::npos) {
+    return gtfs_event_seconds::kMissing;
+  }
+  auto value = 0U;
+  auto const end = text.data() + text.size();
+  auto const [ptr, error] =
+      std::from_chars(text.data() + second + 1U, end, value);
+  return error == std::errc{} && ptr == end && value < 60U
+             ? static_cast<std::uint8_t>(value)
+             : gtfs_event_seconds::kMissing;
+}
 
 void add_distance(auto& trip_data, double const distance) {
   auto& distances = trip_data.distance_traveled_;
@@ -123,7 +143,8 @@ void read_stop_times(trip_data& trips,
 
   // Parse regular trip.
   auto const parse_regular_trip = [&](csv_stop_time const& s, trip* t,
-                                      location_idx_t const l) {
+                                      location_idx_t const l,
+                                      trip_data::schedule_details* details) {
     auto const arrival_time = hhmm_to_min(*s.arrival_time_);
     auto const departure_time = hhmm_to_min(*s.departure_time_);
     auto const in_allowed = *s.pickup_type_ != 1;
@@ -135,6 +156,11 @@ void read_stop_times(trip_data& trips,
     t->requires_interpolation_ |= arrival_time == kInterpolate;
     t->requires_interpolation_ |= departure_time == kInterpolate;
     t->event_times_.push_back({.arr_ = arrival_time, .dep_ = departure_time});
+    if (details != nullptr) {
+      details->seconds_.push_back(
+          {.arrival_ = second_remainder(*s.arrival_time_),
+           .departure_ = second_remainder(*s.departure_time_)});
+    }
     if (store_distances) {
       add_distance(*t, *s.distance_);
     }
@@ -142,6 +168,7 @@ void read_stop_times(trip_data& trips,
   };
 
   auto last_trip = static_cast<trip*>(nullptr);
+  auto* last_details = static_cast<trip_data::schedule_details*>(nullptr);
   auto last_trip_id = std::string{};
 
   auto const timer = scoped_timer{"read stop times"};
@@ -175,6 +202,12 @@ void read_stop_times(trip_data& trips,
           t = &trips.data_[*trip_idx];
           last_trip_id = t_id;
           last_trip = t;
+          if (!trips.schedule_details_.empty()) {
+            auto const details = trips.schedule_details_.find(t->trip_idx_);
+            last_details = details == end(trips.schedule_details_)
+                               ? nullptr
+                               : &details->second;
+          }
 
           t->from_line_ = line_number;
         }
@@ -244,7 +277,7 @@ void read_stop_times(trip_data& trips,
         if (l == location_idx_t::invalid()) {
           parse_flex_trip(s, t, l_group, flex_area);
         } else {
-          parse_regular_trip(s, t, l);
+          parse_regular_trip(s, t, l, last_details);
         }
       });
 

@@ -27,6 +27,12 @@ namespace nigiri {
 
 struct day_list;
 
+struct gtfs_event_seconds {
+  static constexpr auto kMissing = std::uint8_t{255U};
+  std::uint8_t arrival_{kMissing};
+  std::uint8_t departure_{kMissing};
+};
+
 struct location_id_hash {
   using is_transparent = void;
 
@@ -61,6 +67,13 @@ struct location_id_equals {
 };
 
 struct timetable {
+  struct gtfs_schedule_details_view {
+    string_idx_t service_id_{string_idx_t::invalid()};
+    std::span<gtfs_event_seconds const> seconds_{};
+  };
+
+  gtfs_schedule_details_view get_gtfs_schedule_details(trip_idx_t) const;
+
   struct locations {
     bool is_virt(location_idx_t const l) const {
       return to_idx(l) >= types_.size()  // rt virt
@@ -545,6 +558,15 @@ struct timetable {
   };
 
   ticketing_links ticketing_links_;
+
+  // GTFS details are indexed by original trip, before block or route merging.
+  // A service ID is compared within the trip's source.
+  struct gtfs_schedule_details_idx {
+    string_idx_t service_id_;
+    std::uint32_t seconds_idx_;
+  };
+  hash_map<trip_idx_t, gtfs_schedule_details_idx> gtfs_schedule_details_;
+  vecvec<std::uint32_t, gtfs_event_seconds> gtfs_stop_time_seconds_;
 };
 
 struct loc {

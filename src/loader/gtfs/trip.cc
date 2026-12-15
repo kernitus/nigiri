@@ -226,7 +226,8 @@ trip_data read_trips(
     std::array<bool, kNumClasses> const& bikes_allowed_default,
     std::array<bool, kNumClasses> const& cars_allowed_default,
     std::array<bool, kNumClasses> const& reservation_not_required_default,
-    script_runner const& user_script) {
+    script_runner const& user_script,
+    std::optional<std::string> const& schedule_details_agency) {
   struct csv_trip {
     utl::csv_col<utl::cstr, UTL_NAME("route_id")> route_id_;
     utl::csv_col<utl::cstr, UTL_NAME("service_id")> service_id_;
@@ -376,6 +377,19 @@ trip_data read_trips(
             t.ticketing_type.val() == 1});
         ret.data_.back().trip_idx_ =
             register_trip(tt, ctx, x, direction == "0" || direction == "1");
+        if (schedule_details_agency) {
+          auto const agency = tt.route_ids_[src].route_id_provider_[route_id];
+          if (schedule_details_agency->empty() ||
+              (agency != provider_idx_t::invalid() &&
+               tt.strings_.get(tt.providers_[agency].id_) ==
+                   *schedule_details_agency)) {
+            ret.schedule_details_.emplace(
+                ret.data_.back().trip_idx_,
+                trip_data::schedule_details{
+                    .service_id_ = tt.strings_.store(t.service_id_->view()),
+                    .seconds_ = {}});
+          }
+        }
         ret.data_.back().clasz_ = trip_clasz;
         ret.trips_.emplace(t.trip_id_->to_str(), gtfs_trp_idx);
         if (blk != nullptr) {

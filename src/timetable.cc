@@ -254,6 +254,17 @@ day_list timetable::days(bitfield const& bf) const {
   return day_list{bf, internal_interval_days().from_};
 }
 
+timetable::gtfs_schedule_details_view timetable::get_gtfs_schedule_details(
+    trip_idx_t const trip) const {
+  auto const it = gtfs_schedule_details_.find(trip);
+  if (it == end(gtfs_schedule_details_)) {
+    return {};
+  }
+  auto const& [service_id, idx] = it->second;
+  auto const seconds = gtfs_stop_time_seconds_[idx];
+  return {service_id, std::span{seconds.data(), seconds.size()}};
+}
+
 cista::wrapped<timetable> timetable::read(std::filesystem::path const& p) {
   return cista::read<timetable>(p);
 }

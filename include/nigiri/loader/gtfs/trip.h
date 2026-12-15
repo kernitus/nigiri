@@ -145,6 +145,11 @@ struct trip_data {
   hash_map<std::string, std::unique_ptr<block>> blocks_;
   vector_map<gtfs_trip_idx_t, trip> data_;
   hash_set<pair<gtfs_trip_idx_t, gtfs_trip_idx_t>> no_stay_seated_;
+  struct schedule_details {
+    string_idx_t service_id_;
+    std::vector<gtfs_event_seconds> seconds_;
+  };
+  hash_map<trip_idx_t, schedule_details> schedule_details_;
 };
 
 enum class interpolate_result { kOk, kErrorLastMissing, kErrorFirstMissing };
@@ -164,7 +169,8 @@ trip_data read_trips(
     std::array<bool, kNumClasses> const& bikes_allowed_default,
     std::array<bool, kNumClasses> const& cars_allowed_default,
     std::array<bool, kNumClasses> const& reservation_not_required_default,
-    script_runner const& = script_runner{});
+    script_runner const& = script_runner{},
+    std::optional<std::string> const& schedule_details_agency = std::nullopt);
 
 void read_frequencies(trip_data&, std::string_view);
 

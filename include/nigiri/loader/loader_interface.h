@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <optional>
+#include <string>
 #include <string_view>
 
 #include "nigiri/loader/assistance.h"
@@ -25,6 +27,9 @@ struct loader_config {
   bool extend_calendar_{false};
   std::string user_script_{};
   hash_set<std::string> base_paths_{};
+  // Retain original service IDs and event seconds for GTFS trip matching.
+  // An empty string selects all agencies. An unset value disables storage.
+  std::optional<std::string> gtfs_schedule_details_agency_{};
 };
 
 struct import_context;
