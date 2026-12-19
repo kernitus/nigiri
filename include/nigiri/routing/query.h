@@ -109,6 +109,18 @@ using td_offsets_t = hash_map<location_idx_t, std::vector<routing::td_offset>>;
 
 struct query {
   void flip_dir();
+  query flip() const;  // a copy for the other direction
+  // Aligned:
+  //   - FWD (arriveBy=false) + extend later
+  //   - BWD (arriveBy=true) + extend earlier
+  //   - on-trip
+  // Opposed:
+  //   - FWD (arriveBy=false) + extend earlier
+  //   - BWD (arriveBy=true) + extend later
+  bool is_aligned(direction) const;
+  bool is_ontrip() const {
+    return std::holds_alternative<unixtime_t>(start_time_);
+  }
   query& sanitize(timetable const&);
   bool operator==(query const& o) const;
 
@@ -123,6 +135,7 @@ struct query {
   std::uint8_t max_transfers_{kMaxTransfers};
   duration_t max_travel_time_{kMaxTravelTime};
   unsigned min_connection_count_{0U};
+  bool strict_min_connection_count_{false};
   bool extend_interval_earlier_{false};
   bool extend_interval_later_{false};
   std::optional<interval<unixtime_t>> max_interval_{};
@@ -136,9 +149,10 @@ struct query {
   double fastest_direct_factor_{1.0};
   bool slow_direct_{false};
   double fastest_slow_direct_factor_{2.0};
-  bool keep_last_ontrip_{false};
   std::vector<provider_idx_t> allowed_providers_{};
 };
+
+day_idx_t base_day(timetable const&, query const&);
 
 inline filter_mask_t required_filters(query const& q) {
   return q.required_filters_ |

@@ -11,15 +11,18 @@
 #include "nigiri/location_routes.h"
 #include "nigiri/routing/journey.h"
 #include "nigiri/routing/limits.h"
-#include "nigiri/routing/mc_context.h"
 #include "nigiri/routing/pareto_set.h"
 #include "nigiri/routing/provider_filter.h"
+#include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/active_runs.h"
+#include "nigiri/routing/raptor/bmrap_slack.h"
+#include "nigiri/routing/raptor/bounds_view.h"
 #include "nigiri/routing/raptor/debug.h"
 #include "nigiri/routing/raptor/raptor_state.h"
 #include "nigiri/routing/raptor/raptor_stats.h"
 #include "nigiri/routing/raptor/reconstruct.h"
 #include "nigiri/routing/search_location.h"
+#include "nigiri/routing/start_times.h"
 #include "nigiri/routing/transfer_time_settings.h"
 #include "nigiri/routing/transfers.h"
 #include "nigiri/rt/rt_timetable.h"
@@ -33,8 +36,8 @@ enum class search_mode { kOneToOne, kOneToAll };
 
 template <direction SearchDir,
           bool Rt,
-          via_offset_t Vias,
-          search_mode SearchMode>
+          via_offset_t Vias = 0U,
+          search_mode SearchMode = search_mode::kOneToOne>
 struct raptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
@@ -44,7 +47,7 @@ struct raptor {
     delta const* offsets_{nullptr};
   };
 
-  static constexpr bool kUseLowerBounds = true;
+  static constexpr bool kUseLowerBounds = SearchMode == search_mode::kOneToOne;
 
   u8_minutes get_transfer_time(location_idx_t const l) const {
     return routing::get_transfer_time(tt_, Rt ? rtt_ : nullptr, l);
@@ -72,22 +75,11 @@ struct raptor {
   }
   static auto dir(auto a) { return (kFwd ? 1 : -1) * a; }
 
-  raptor(
-      timetable const& tt,
-      rt_timetable const* rtt,
-      raptor_state& state,
-      bitvec const& is_dest,
-      std::array<bitvec, kMaxVias> const& is_via,
-      std::vector<std::uint16_t> const& dist_to_dest,
-      hash_map<location_idx_t, std::vector<td_offset>> const& td_dist_to_dest,
-      std::vector<std::uint16_t> const& lb,
-      std::vector<via_stop> const& via_stops,
-      day_idx_t const base,
-      clasz_mask_t const allowed_claszes,
-      filter_mask_t const required_filters,
-      transfer_time_settings const& tts,
-      profile_idx_t const prf_idx,
-      mc_context const& = {})
+  raptor(timetable const& tt,
+         rt_timetable const* rtt,
+         raptor_state& state,
+         query const& q,
+         bool const with_lb = true)
       : tt_{tt},
         rtt_{rtt},
         n_days_{tt_.internal_interval_days().size().count()},
@@ -98,18 +90,16 @@ struct raptor {
         tmp_{state_.get_tmp<Vias>()},
         best_{state_.get_best<Vias>()},
         round_times_{state.get_round_times<Vias>()},
-        is_dest_{is_dest},
-        is_via_{is_via},
-        dist_to_end_{dist_to_dest},
-        td_dist_to_end_{td_dist_to_dest},
-        lb_{lb},
-        via_stops_{via_stops},
-        base_{base},
-        bounds_{std::as_const(state_).template get_bounds<Vias>()},
-        prf_idx_{prf_idx},
-        allowed_claszes_{allowed_claszes},
-        required_filters_{required_filters},
-        transfer_time_settings_{tts} {
+        dest_{q.destination_.empty() && q.td_dest_.empty()
+                  ? state_.no_dest_
+                  : state_.dest_[kFwd ? 0U : 1U]},
+        base_{base_day(tt, q)},
+        prf_idx_{q.prf_idx_},
+        allowed_claszes_{q.allowed_claszes_},
+        required_filters_{required_filters(q)},
+        transfer_time_settings_{q.transfer_time_settings_} {
+    dest_.set(tt, rtt, q, SearchDir, with_lb && kUseLowerBounds);
+    provider_filter_.set(q.allowed_providers_, n_routes_);
     assert(Vias == via_stops_.size());
 
     if constexpr (SearchMode == search_mode::kOneToAll) {
@@ -133,16 +123,18 @@ struct raptor {
 
   algo_stats_t get_stats() const { return stats_; }
 
-  void set_allowed_providers(std::span<provider_idx_t const> const allowed) {
-    provider_filter_.set(allowed, n_routes_);
-  }
-
-  void fill_bounds(std::size_t const n_rows) {
+  // The round times as bounds for a search in the other direction (pong,
+  // bmrap): row i = at most i trips, in the state's `slot`.
+  bounds_view fill_bounds(std::size_t const n_rows, unsigned const slot = 0U) {
     auto& s = state_;
     auto const n = static_cast<std::size_t>(s.n_locations_);
 
     auto const src = std::as_const(s).template get_round_times<Vias>();
-    auto dst = s.template get_bounds<Vias>();
+    auto* const data = s.bounds_storage_[slot].data();
+    auto dst = flat_matrix_view<std::array<delta_t, Vias + 1>>{
+        {reinterpret_cast<std::array<delta_t, Vias + 1>*>(data), n * kNRounds},
+        kNRounds,
+        n};
 
     // Copy k=0 verbatim (rest is folded from here).
     for (auto x = std::size_t{0U}; x != n; ++x) {
@@ -172,26 +164,46 @@ struct raptor {
       }
     }
 
-    if constexpr (Rt) {
-      if (has_profile_td_footpaths(prf_idx_)) {
-        // td_footpaths have no upper bound -> disable pruning
-        constexpr auto const kPassAll =
-            kFwd ? std::numeric_limits<delta_t>::min()
-                 : std::numeric_limits<delta_t>::max();
-        auto const& td_stops = (kFwd ? rtt_->has_td_footpaths_out_
-                                     : rtt_->has_td_footpaths_in_)[prf_idx_];
-        td_stops.for_each_set_bit([&](location_idx_t const x) {
-          for (auto k = std::size_t{0U}; k != n_rows; ++k) {
-            for (auto v = std::size_t{0U}; v != Vias + 1U; ++v) {
-              dst[k][to_idx(x)][v] = kPassAll;
-            }
+    // Adjust for transfer time.
+    // e.g. FWD train arrival at 10:00 -> +5 min transfer = round time 10:05
+    //      BWD train departure at 10:05 -> -5 min transfer = round time 10:00
+    //      -> without adjustment, 10:00 < 10:05 gets rejected
+    //      -> FWD has to write round time 10:05 - 5min transfer = 10:00
+    //        (footpath arrivals have weaker pruning)
+    constexpr auto const kPassAll = kFwd ? std::numeric_limits<delta_t>::min()
+                                         : std::numeric_limits<delta_t>::max();
+    for (auto x = std::size_t{0U}; x != n; ++x) {
+      auto const l = location_idx_t{x};
+      auto const transfer_time = get_transfer_time(l);
+      auto const off =
+          dir(adjusted_transfer_time(transfer_time_settings_,
+                                     static_cast<int>(transfer_time.count())) +
+              via_stays(l));
+      for (auto k = std::size_t{0U}; k != n_rows; ++k) {
+        for (auto& b : dst[k][x]) {
+          if (transfer_time == kNoTransferAllowed) {
+            b = kPassAll;
+          } else if (b != kInvalid) {
+            b = clamp(b - off);
           }
-        });
+        }
       }
     }
+
+    return {.data_ = data,
+            .n_locations_ = static_cast<std::uint32_t>(n),
+            .max_k_ = static_cast<std::uint8_t>(n_rows - 1U)};
   }
 
-  void set_bounds(unsigned const last_round) { bounds_last_k_ = last_round; }
+  void produce_bounds() { produce_bounds_ = true; }
+
+  void set_start_round(unsigned const k) { start_round_ = k; /* staggered */ }
+
+  void prune_with_slack() { prune_with_slack_ = true; }
+
+  void set_bounds(bounds_view const& b, unsigned const last_k) {
+    bounds_ = b.shifted<Vias>(last_k);
+  }
 
   void reset_arrivals() {
     utl::fill(time_at_dest_, kInvalid);
@@ -212,18 +224,12 @@ struct raptor {
     }
   }
 
-  void add_start(location_idx_t const l,
-                 unixtime_t const t,
-                 via_offset_t const v = 0U) {
-    trace_upd(
-        "adding start [fwd={}] {}: {}, v={} [current: best={}, round={} => "
-        "best={}]\n",
-        kFwd, loc{tt_, l}, t, v, to_unix(best_[to_idx(l)][v]),
-        to_unix(round_times_[0U][to_idx(l)][v]),
-        get_best(t, to_unix(best_[to_idx(l)][v])));
-    round_times_[0U][to_idx(l)][v] =
-        get_best(to_delta(t), round_times_[0U][to_idx(l)][v]);
-    state_.station_mark_.set(to_idx(l), true);
+  void add_starts(std::span<start const> const starts) {
+    for (auto const& s : starts) {
+      auto& t = round_times_[start_round_][to_idx(s.stop_)][s.v_];
+      t = get_best(to_delta(s.time_at_stop_), t);
+      state_.station_mark_.set(to_idx(s.stop_), true);
+    }
   }
 
   void execute(
@@ -231,7 +237,8 @@ struct raptor {
       std::uint8_t const max_transfers,
       std::array<unixtime_t, kMaxTransfers + 2U> const& worst_time_at_dest,
       pareto_set<journey>& results) {
-    auto const end_k = std::min(max_transfers, kMaxTransfers) + 2U;
+    auto const end_k = max_transfers + 2U + start_round_;
+    start_time_ = unix_to_delta(base(), start_time);
 
     for (auto k = 0U; k != time_at_dest_.size(); ++k) {
       time_at_dest_[k] =
@@ -243,7 +250,7 @@ struct raptor {
     if constexpr (SearchMode == search_mode::kOneToAll) {
       update_one_to_all_arrivals(0U);
     }
-    for (auto k = 1U; k != end_k; ++k) {
+    for (auto k = start_round_ + 1U; k != end_k; ++k) {
       for (auto i = 0U; i != n_locations_; ++i) {
         for (auto v = 0U; v != Vias + 1; ++v) {
           best_[i][v] = get_best(round_times_[k][i][v], best_[i][v]);
@@ -366,7 +373,11 @@ private:
     return tt_.internal_interval_days().from_ + as_int(base_) * date::days{1};
   }
 
+  // no lower bounds (lb_ empty): 0 / reachable
   std::uint16_t get_lb(std::uint32_t const i) const {
+    if (lb_.empty()) {
+      return 0U;
+    }
     if constexpr (kUseLowerBounds) {
       assert(i < lb_.size());
       return lb_[i];
@@ -376,6 +387,9 @@ private:
   }
 
   bool lb_reachable(std::uint32_t const i) const {
+    if (lb_.empty()) {
+      return true;
+    }
     if constexpr (kUseLowerBounds) {
       assert(i < lb_.size());
       return lb_[i] != kUnreachable;
@@ -394,39 +408,16 @@ private:
     return is_better_or_eq(a, b);
   }
 
-  bool within_bounds(unsigned const k,
-                     std::size_t const l,
-                     delta_t const t,
-                     std::size_t const v) const {
-    if (bounds_last_k_ == 0U) {
-      return true;
-    }
-
-    assert(k <= bounds_last_k_);
-    assert(v <= Vias);
-
-    auto const row = bounds_[bounds_last_k_ - k];
-    auto const slot = Vias - v;
-    auto const via_stays = [&](std::size_t const stop) {
-      auto stays = 0;
-      if constexpr (Vias != 0U) {
-        for (auto w = std::size_t{0U}; w != Vias; ++w) {
-          if (is_via_[w][static_cast<bitvec::size_type>(stop)]) {
-            stays += static_cast<int>(via_stops_[w].stay_.count());
-          }
+  int via_stays(location_idx_t const l) const {
+    auto stays = 0;
+    if constexpr (Vias != 0U) {
+      for (auto w = std::size_t{0U}; w != Vias; ++w) {
+        if (is_via_[w][to_idx(l)]) {
+          stays += static_cast<int>(via_stops_[w].stay_.count());
         }
       }
-      return stays;
-    };
-
-    auto const transfer_time = get_transfer_time(location_idx_t{l});
-    return transfer_time == kNoTransferAllowed ||
-           is_better_or_eq(t,
-                           row[l][slot] +
-                               dir(adjusted_transfer_time(
-                                   transfer_time_settings_,
-                                   static_cast<int>(transfer_time.count()))) +
-                               dir(via_stays(l)));
+    }
+    return stays;
   }
 
   template <bool WithClaszFilter, bool WithFilters>
@@ -561,7 +552,7 @@ private:
           auto const relax = [&](int const transfer_time) {
             auto const fp_target_time =
                 clamp(tmp_time + transfer_time + dir(stay.count()));
-            if (bounds_last_k_ == 0U &&
+            if ((bounds_.data_ == nullptr || produce_bounds_) &&
                 is_better(fp_target_time, best_[i][target_v])) {
               round_times_[k][i][target_v] =
                   get_best(fp_target_time, round_times_[k][i][target_v]);
@@ -583,7 +574,8 @@ private:
               ++stats_.fp_update_prevented_by_lower_bound_;
               return;
             }
-            if (!within_bounds(k, i, fp_target_time, target_v)) {
+            if (!bounds_.within<SearchDir, Vias>(k, i, fp_target_time,
+                                                 target_v)) {
               return;
             }
 
@@ -663,7 +655,7 @@ private:
                           dir(adjusted_transfer_time(transfer_time_settings_,
                                                      fp.duration().count()) +
                               stay.count()));
-                if (bounds_last_k_ == 0U &&
+                if ((bounds_.data_ == nullptr || produce_bounds_) &&
                     is_better(fp_target_time, best_[target][target_v])) {
                   round_times_[k][target][target_v] = get_best(
                       fp_target_time, round_times_[k][target][target_v]);
@@ -689,7 +681,8 @@ private:
                         to_unix(time_at_dest_[k]));
                     continue;
                   }
-                  if (!within_bounds(k, target, fp_target_time, target_v)) {
+                  if (!bounds_.within<SearchDir, Vias>(
+                          k, target, fp_target_time, target_v)) {
                     continue;
                   }
 
@@ -782,7 +775,7 @@ private:
                       via_stay(v, start_v) + via_stay(start_v, target_v);
                   auto const fp_target_time =
                       clamp(tmp_time + dir(duration.count() + stay.count()));
-                  if (bounds_last_k_ == 0U &&
+                  if ((bounds_.data_ == nullptr || produce_bounds_) &&
                       is_better(fp_target_time, best_[target][target_v])) {
                     round_times_[k][target][target_v] = get_best(
                         fp_target_time, round_times_[k][target][target_v]);
@@ -808,7 +801,8 @@ private:
                           to_unix(time_at_dest_[k]));
                       continue;
                     }
-                    if (!within_bounds(k, target, fp_target_time, target_v)) {
+                    if (!bounds_.within<SearchDir, Vias>(
+                            k, target, fp_target_time, target_v)) {
                       continue;
                     }
 
@@ -884,7 +878,7 @@ private:
                 loc{tt_, location_idx_t{kIntermodalTarget}},
                 to_unix(best_[kIntermodalTarget][Vias]), to_unix(end_time));
 
-            if (is_better_loose(end_time, time_at_dest_[k])) {
+            if (improves_intermodal_target(k, end_time)) {
               round_times_[k][kIntermodalTarget][Vias] = end_time;
               best_[kIntermodalTarget][Vias] = end_time;
               update_time_at_dest(k, end_time);
@@ -911,7 +905,7 @@ private:
             loc{tt_, location_idx_t{kIntermodalTarget}},
             to_unix(best_[kIntermodalTarget][Vias]), to_unix(end_time));
 
-        if (is_better_loose(end_time, time_at_dest_[k])) {
+        if (improves_intermodal_target(k, end_time)) {
           round_times_[k][kIntermodalTarget][Vias] = end_time;
           best_[kIntermodalTarget][Vias] = end_time;
           update_time_at_dest(k, end_time);
@@ -1062,7 +1056,8 @@ private:
             can_use(stop_idx, finish_event)) {
           for (auto j = 0U; j != Vias + 1; ++j) {
             auto const v = Vias - j;
-            if (!et[v] || !within_bounds(k, l_idx, by_transport, v)) {
+            if (!et[v] ||
+                !bounds_.within<SearchDir, Vias>(k, l_idx, by_transport, v)) {
               continue;
             }
             trace_upd("┊ │k={}    run stop={} time={} => update\n", k,
@@ -1239,7 +1234,7 @@ private:
               lb_reachable(l_idx) &&
               is_better_loose(by_transport + dir(get_lb(l_idx)),
                               time_at_dest_[k]) &&
-              within_bounds(k, l_idx, by_transport, cs)) {
+              bounds_.within<SearchDir, Vias>(k, l_idx, by_transport, cs)) {
             trace_upd(
                 "┊ │k={} cs={}    name={}, dbg={}, "
                 "time_by_transport={}, "
@@ -1448,12 +1443,29 @@ private:
 
   bool is_intermodal_dest() const { return !dist_to_end_.empty(); }
 
+  bool improves_intermodal_target(unsigned const k, delta_t const t) const {
+    return
+        // might be slacked -> necessary but not sufficient in slacked runs
+        is_better_loose(t, time_at_dest_[k]) &&
+
+        // best_ alone misses time_at_dest_'s pruning (worst_time_at_dest
+        // bounds) => both checks are needed
+        is_better_or_eq(t, best_[kIntermodalTarget][Vias]);
+  }
+
   void update_time_at_dest(unsigned const k, delta_t const t) {
     if constexpr (SearchMode == search_mode::kOneToAll) {
       return;
     }
+    auto const travel = static_cast<double>(dir(t - start_time_));
+    auto const slacked =
+        !prune_with_slack_
+            ? t
+            : clamp(
+                  static_cast<int>(start_time_) +
+                  dir(static_cast<int>(std::llround(slacked_travel(travel)))));
     for (auto i = k; i != time_at_dest_.size(); ++i) {
-      time_at_dest_[i] = get_best(time_at_dest_[i], t);
+      time_at_dest_[i] = get_best(time_at_dest_[i], slacked);
     }
   }
 
@@ -1468,17 +1480,21 @@ private:
   std::span<std::array<delta_t, Vias + 1>> tmp_;
   std::span<std::array<delta_t, Vias + 1>> best_;
   flat_matrix_view<std::array<delta_t, Vias + 1>> round_times_;
-  bitvec const& is_dest_;
-  std::array<bitvec, kMaxVias> const& is_via_;
-  std::vector<std::uint16_t> const& dist_to_end_;
-  hash_map<location_idx_t, std::vector<td_offset>> const& td_dist_to_end_;
-  std::vector<std::uint16_t> const& lb_;
-  std::vector<via_stop> const& via_stops_;
+  unsigned start_round_{0U};
+  delta_t start_time_{0};
+  bool prune_with_slack_{false};
+  destinations& dest_;
+  bitvec const& is_dest_{dest_.is_dest_};
+  std::array<bitvec, kMaxVias> const& is_via_{dest_.is_via_};
+  std::vector<std::uint16_t> const& dist_to_end_{dest_.dist_to_dest_};
+  td_offsets_t const& td_dist_to_end_{dest_.td_dist_to_dest_};
+  std::vector<std::uint16_t> const& lb_{dest_.lb_};
+  std::vector<via_stop> const& via_stops_{dest_.via_stops_};
   std::array<delta_t, kMaxTransfers + 2> time_at_dest_;
   day_idx_t base_;
   raptor_stats stats_;
-  flat_matrix_view<std::array<delta_t, Vias + 1U> const> bounds_;
-  unsigned bounds_last_k_{0U};
+  bounds_view bounds_{};
+  bool produce_bounds_{false};
   profile_idx_t prf_idx_{0U};
   clasz_mask_t allowed_claszes_;
   filter_mask_t required_filters_;

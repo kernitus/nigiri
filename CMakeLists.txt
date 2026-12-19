@@ -70,7 +70,8 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang")
         -Wno-nrvo
         -Wno-thread-safety-negative
         -Wno-unused-template
-        -Wno-unused-private-field)
+        -Wno-unused-private-field
+        -Wno-disabled-macro-expansion)
 elseif ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "AppleClang")
   set(nigiri-compile-options -Wall -Wextra)
 elseif (NOT MSVC)
@@ -92,6 +93,7 @@ target_link_libraries(
   nigiri
   PUBLIC
   cista
+  ctx
   geo
   utl
   fmt
@@ -110,6 +112,7 @@ target_link_libraries(
   PRIVATE
   boost-iostreams
   zlibstatic
+  icui18n
 )
 target_compile_features(nigiri PUBLIC cxx_std_23)
 target_compile_options(nigiri PRIVATE ${nigiri-compile-options})
@@ -124,7 +127,7 @@ target_compile_features(nigiri-import PUBLIC cxx_std_23)
 # --- BENCHMARK ---
 file(GLOB_RECURSE nigiri-benchmark-files exe/benchmark.cc)
 add_executable(nigiri-benchmark ${nigiri-benchmark-files})
-target_link_libraries(nigiri-benchmark PRIVATE nigiri boost-program_options ianatzdb-res)
+target_link_libraries(nigiri-benchmark PRIVATE nigiri boost-program_options ianatzdb-res yaml-cpp)
 target_compile_features(nigiri-benchmark PUBLIC cxx_std_23)
 
 # --- QA ---
@@ -143,7 +146,7 @@ configure_file(
 file(GLOB_RECURSE nigiri-test-files test/*.cc)
 add_executable(nigiri-test ${nigiri-test-files})
 target_include_directories(nigiri-test PRIVATE include)
-target_link_libraries(nigiri-test nigiri gmock ianatzdb-res nigiri-generated)
+target_link_libraries(nigiri-test nigiri gmock ianatzdb-res nigiri-generated icuuc)
 target_compile_features(nigiri-test PUBLIC cxx_std_23)
 target_compile_options(nigiri-test PRIVATE ${nigiri-compile-options})
 
@@ -160,9 +163,15 @@ if (NIGIRI_CUDA)
   if (MSVC)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
   else()
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr -lineinfo")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -isystem=${CMAKE_CURRENT_SOURCE_DIR}/cmake/cuda-glibc-compat --expt-relaxed-constexpr -lineinfo")
   endif()
+
   enable_language(CUDA)
+
+  if (CMAKE_CUDA_ARCHITECTURES MATCHES "^[0-9]+$" AND CMAKE_CUDA_ARCHITECTURES LESS 60)
+    # The GPU code needs sm_60 or newer, CUDA 12 defaults to sm_52.
+    set(CMAKE_CUDA_ARCHITECTURES 60)
+  endif()
 
   find_package(CUDAToolkit REQUIRED)
   file(GLOB_RECURSE nigiri-gpu-files src/*.cu)

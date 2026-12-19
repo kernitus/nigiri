@@ -4,13 +4,14 @@
 
 #include "fmt/ranges.h"
 
-#include "utl/enumerate.h"
 #include "utl/raii.h"
 
 #include "nigiri/for_each_meta.h"
+#include "nigiri/routing/dijkstra.h"
 #include "nigiri/routing/get_earliest_transport.h"
 #include "nigiri/routing/journey.h"
 #include "nigiri/routing/raptor/reconstruct.h"
+#include "nigiri/routing/start_times.h"
 #include "nigiri/routing/tb/query_engine.h"
 #include "nigiri/routing/tb/segment_info.h"
 #include "nigiri/routing/tb/settings.h"
@@ -23,28 +24,14 @@
 namespace nigiri::routing::tb {
 
 template <bool UseLowerBounds>
-query_engine<UseLowerBounds>::query_engine(
-    timetable const& tt,
-    rt_timetable const*,
-    query_state& state,
-    bitvec const& is_dest,
-    std::array<bitvec, kMaxVias> const&,
-    std::vector<std::uint16_t> const& dist_to_dest,
-    hash_map<location_idx_t, std::vector<td_offset>> const&,
-    std::vector<std::uint16_t> const& lb,
-    std::vector<via_stop> const&,
-    day_idx_t const base,
-    clasz_mask_t,
-    filter_mask_t,
-    transfer_time_settings,
-    profile_idx_t,
-    mc_context const&)
-    : tt_{tt},
-      state_{state},
-      is_dest_{is_dest},
-      dist_to_dest_{dist_to_dest},
-      lb_{lb},
-      base_{base - QUERY_DAY_SHIFT} {
+query_engine<UseLowerBounds>::query_engine(timetable const& tt,
+                                           rt_timetable const* rtt,
+                                           query_state& state,
+                                           query const& q)
+    : tt_{tt}, state_{state}, base_{base_day(tt, q) - QUERY_DAY_SHIFT} {
+  if constexpr (UseLowerBounds) {
+    dijkstra(tt, rtt, q, direction::kForward, state_.lb_);
+  }
   state_.q_n_.base_ = base_;
   stats_.lower_bound_pruning_ = UseLowerBounds;
   state_.reset();
@@ -74,20 +61,18 @@ query_engine<UseLowerBounds>::query_engine(
     }
   };
 
-  if (dist_to_dest.empty()) /* Destination is stop. */ {
-    is_dest_.for_each_set_bit([&](std::size_t const i) {
-      auto const l = location_idx_t{i};
-      tb_debug("{} is dest!", loc{tt_, l});
-      mark_dest_segments(l, duration_t{0U});
+  auto const intermodal =
+      q.dest_match_mode_ == location_match_mode::kIntermodal;
+  for (auto const& d :
+       collect_destinations(tt, rtt, q.destination_, q.dest_match_mode_)) {
+    if (intermodal) /* Destination is coordinate. */ {
+      mark_dest_segments(d.target_, d.duration_);
+    } else /* Destination is stop. */ {
+      tb_debug("{} is dest!", loc{tt_, d.target_});
+      mark_dest_segments(d.target_, duration_t{0U});
       for (auto const fp :
-           tt_.locations_.footpaths_in_[state_.tbd_.prf_idx_][l]) {
+           tt_.locations_.footpaths_in_[state_.tbd_.prf_idx_][d.target_]) {
         mark_dest_segments(fp.target(), fp.duration());
-      }
-    });
-  } else /* Destination is coordinate. */ {
-    for (auto const [l_idx, dist] : utl::enumerate(dist_to_dest_)) {
-      if (dist != kUnreachable) {
-        mark_dest_segments(location_idx_t{l_idx}, duration_t{dist});
       }
     }
   }
@@ -226,37 +211,38 @@ void query_engine<UseLowerBounds>::seg_transfers(queue_idx_t const q,
 }
 
 template <bool UseLowerBounds>
-void query_engine<UseLowerBounds>::add_start(location_idx_t const l,
-                                             unixtime_t const t,
-                                             via_offset_t) {
-  auto const [day, mam] = tt_.day_idx_mam(t);
-  for (auto const r : tt_.location_routes_[l]) {
-    // iterate stop sequence of route, skip last stop
-    auto const stop_seq = tt_.route_location_seq_[r];
-    for (auto i = stop_idx_t{0U}; i < stop_seq.size() - 1; ++i) {
-      auto const stp = stop{stop_seq[i]};
-      if (!stp.in_allowed() || stp.location_idx() != l) {
-        continue;
-      }
+void query_engine<UseLowerBounds>::add_starts(
+    std::span<start const> const starts) {
+  for (auto const& s : starts) {
+    auto const [day, mam] = tt_.day_idx_mam(s.time_at_stop_);
+    for (auto const r : tt_.location_routes_[s.stop_]) {
+      // iterate stop sequence of route, skip last stop
+      auto const stop_seq = tt_.route_location_seq_[r];
+      for (auto i = stop_idx_t{0U}; i < stop_seq.size() - 1; ++i) {
+        auto const stp = stop{stop_seq[i]};
+        if (!stp.in_allowed() || stp.location_idx() != s.stop_) {
+          continue;
+        }
 
-      auto const et = get_earliest_transport<direction::kForward>(
-          tt_, tt_, 0U, r, i, day, mam, stp.location_idx(),
-          [](day_idx_t, std::int16_t) { return false; });
-      if (!et.is_valid()) {
-        continue;
-      }
+        auto const et = get_earliest_transport<direction::kForward>(
+            tt_, tt_, 0U, r, i, day, mam, stp.location_idx(),
+            [](day_idx_t, std::int16_t) { return false; });
+        if (!et.is_valid()) {
+          continue;
+        }
 
-      auto const query_day_offset = to_idx(et.day_) - to_idx(base_);
-      if (query_day_offset < 0 || query_day_offset >= kTBMaxDayOffset) {
-        continue;
-      }
+        auto const query_day_offset = to_idx(et.day_) - to_idx(base_);
+        if (query_day_offset < 0 || query_day_offset >= kTBMaxDayOffset) {
+          continue;
+        }
 
-      auto const transport_first_segment =
-          state_.tbd_.transport_first_segment_[et.t_idx_];
-      state_.q_n_.initial_enqueue(
-          state_.tbd_, transport_first_segment, transport_first_segment + i, r,
-          et.t_idx_, static_cast<query_day_offset_t>(query_day_offset), et.day_,
-          stats_.max_pareto_set_size_);
+        auto const transport_first_segment =
+            state_.tbd_.transport_first_segment_[et.t_idx_];
+        state_.q_n_.initial_enqueue(
+            state_.tbd_, transport_first_segment, transport_first_segment + i,
+            r, et.t_idx_, static_cast<query_day_offset_t>(query_day_offset),
+            et.day_, stats_.max_pareto_set_size_);
+      }
     }
   }
 }
