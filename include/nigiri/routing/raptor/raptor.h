@@ -42,6 +42,8 @@ struct raptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
 
+  static constexpr bool kAppliesProviderFilter = true;
+
   struct transport_times {
     delta_t first_dep_{0};
     delta const* offsets_{nullptr};

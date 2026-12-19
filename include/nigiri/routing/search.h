@@ -1,7 +1,5 @@
 #pragma once
 
-#include <type_traits>
-
 #include "fmt/format.h"
 
 #include "utl/equal_ranges_linear.h"
@@ -29,8 +27,6 @@
 #include "nigiri/types.h"
 
 namespace nigiri::routing {
-
-struct raptor_state;
 
 struct search_state {
   search_state() = default;
@@ -91,8 +87,9 @@ struct search {
     stats_.fastest_direct_ =
         static_cast<std::uint64_t>(fastest_direct_.count());
 
-    // The operator filter is applied by the CPU RAPTOR engines only.
-    if constexpr (!std::is_same_v<algo_state_t, raptor_state>) {
+    // Only engines that declare kAppliesProviderFilter apply the operator
+    // filter; any other engine would return journeys on excluded operators.
+    if constexpr (!requires { requires Algo::kAppliesProviderFilter; }) {
       utl::verify(q_.allowed_providers_.empty(),
                   "Operator selection requires CPU RAPTOR");
     }

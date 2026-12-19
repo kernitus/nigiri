@@ -2,6 +2,9 @@
 
 #include "nigiri/loader/load.h"
 #include "nigiri/routing/direct.h"
+#include "nigiri/routing/search.h"
+#include "nigiri/routing/tb/preprocess.h"
+#include "nigiri/routing/tb/query_engine.h"
 #include "nigiri/rt/create_rt_timetable.h"
 #include "nigiri/rt/frun.h"
 #include "nigiri/rt/gtfsrt_update.h"
@@ -227,4 +230,23 @@ TEST(routing, provider_filter_applies_to_updated_and_added_trips) {
   EXPECT_EQ(providers(tt, &rtt, local.begin()->legs_),
             (std::vector<std::string_view>{"L"}));
   EXPECT_EQ(local.begin()->arrival_time(), kDay + 10h + 28min);
+}
+
+TEST(routing, provider_filter_is_rejected_by_an_engine_that_cannot_apply_it) {
+  auto const tt = schedule();
+  auto const tbd = routing::tb::preprocess(tt, profile_idx_t{0});
+  auto search_state = routing::search_state{};
+  auto algo_state = routing::tb::query_state{tt, tbd};
+  auto const time = unixtime_t{kDay + 9h + 55min};
+  auto const n_journeys = [&](routing::query q) {
+    return routing::search<direction::kForward,
+                           routing::tb::query_engine<false>>{
+        tt, nullptr, search_state, algo_state, std::move(q)}
+        .execute()
+        .journeys_->size();
+  };
+
+  EXPECT_EQ(n_journeys(query(tt, "A", "B", time)), 1U);
+  EXPECT_THROW(n_journeys(query(tt, "A", "B", time, {"L"})),
+               std::runtime_error);
 }

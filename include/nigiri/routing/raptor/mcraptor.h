@@ -97,6 +97,7 @@ struct mcraptor {
   using algo_state_t = raptor_state;
   using algo_stats_t = raptor_stats;
 
+  static constexpr bool kAppliesProviderFilter = true;
   static constexpr bool kUseLowerBounds = true;
   static constexpr auto const kFwd = (SearchDir == direction::kForward);
   static constexpr auto const kDirIdx = kFwd ? 0U : 1U;
