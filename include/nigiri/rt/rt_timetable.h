@@ -19,6 +19,7 @@
 #include "nigiri/rt/run.h"
 #include "nigiri/rt/service_alert.h"
 #include "nigiri/rt/stop_closures.h"
+#include "nigiri/rt/vehicle_position.h"
 #include "nigiri/stop.h"
 #include "nigiri/string_store.h"
 #include "nigiri/timetable.h"
@@ -461,6 +462,9 @@ struct rt_timetable {
   // Service alerts
   alerts alerts_;
   stop_closures closures_;
+
+  // At most one per run, written by rt::vehicle_position_reader
+  std::vector<rt::vehicle_position> vehicle_positions_;
 
   change_callback_t change_callback_;
 
